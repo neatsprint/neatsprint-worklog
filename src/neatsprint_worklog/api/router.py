@@ -16,6 +16,11 @@ from neatsprint_lib.auth import Principal, get_principal, require_permission
 from neatsprint_lib.db import get_tenant_session
 from neatsprint_lib.errors import ApiError
 from neatsprint_lib.events import enqueue
+from neatsprint_lib.idempotency import (
+    fingerprint_payload,
+    remember_response,
+    replay_if_seen,
+)
 from neatsprint_lib.ids import new_id
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -335,7 +340,12 @@ async def _existing_entry(
 @router.post("/start", status_code=201, summary="Start a work session")
 async def start_session(
     payload: SessionStart, principal: TimerPerm, request: Request, session: SessionDep
-) -> JSONResponse:
+) -> Response:
+    replay = await replay_if_seen(
+        request, principal, fingerprint=fingerprint_payload(payload)
+    )
+    if replay is not None:
+        return replay
     existing = await _open_session(session, principal.tenant_id, principal.user_id)
     if existing is not None:
         raise ApiError(
@@ -373,13 +383,22 @@ async def start_session(
         },
     )
     await session.commit()
-    return JSONResponse(envelope(request, session_payload(work_session, started)), status_code=201)
+    response = JSONResponse(
+        envelope(request, session_payload(work_session, started)), status_code=201
+    )
+    await remember_response(request, response)
+    return response
 
 
 @router.post("/stop", summary="Stop the current work session")
 async def stop_session(
     payload: SessionStop, principal: TimerPerm, request: Request, session: SessionDep
-) -> JSONResponse:
+) -> Response:
+    replay = await replay_if_seen(
+        request, principal, fingerprint=fingerprint_payload(payload)
+    )
+    if replay is not None:
+        return replay
     work_session = await _open_session(session, principal.tenant_id, principal.user_id)
     if work_session is None:
         raise ApiError(404, "no_active_session", "There is no running work session.")
@@ -424,7 +443,7 @@ async def stop_session(
         },
     )
     await session.commit()
-    return JSONResponse(
+    response = JSONResponse(
         envelope(
             request,
             {
@@ -433,6 +452,8 @@ async def stop_session(
             },
         )
     )
+    await remember_response(request, response)
+    return response
 
 
 @router.post("/pause", summary="Pause the current session")
@@ -505,7 +526,12 @@ async def record_idle(
 @router.post("/sync", summary="Batch sync offline time entries")
 async def sync_entries(
     payload: SyncRequest, principal: WritePerm, request: Request, session: SessionDep
-) -> JSONResponse:
+) -> Response:
+    replay = await replay_if_seen(
+        request, principal, fingerprint=fingerprint_payload(payload)
+    )
+    if replay is not None:
+        return replay
     created: list[str] = []
     skipped: list[str] = []
     scopes: dict[tuple[UUID | None, UUID | None, UUID | None], tuple[UUID | None, UUID | None]] = {}
@@ -536,9 +562,11 @@ async def sync_entries(
         )
         created.append(str(entry.id))
     await session.commit()
-    return JSONResponse(
+    response = JSONResponse(
         envelope(request, {"created": created, "skipped": skipped}, count=len(created))
     )
+    await remember_response(request, response)
+    return response
 
 
 @router.post("/entries", status_code=201, summary="Add manual time")

@@ -451,8 +451,8 @@ wheels = [
 
 [[package]]
 name = "neatsprint-lib"
-version = "0.4.0"
-source = { git = "https://github.com/neatsprint/neatsprint-lib?rev=v0.4.0#00d85ab9b4d2d377f3362c0f71d283ff5f4c394d" }
+version = "0.6.1"
+source = { git = "https://github.com/neatsprint/neatsprint-lib?rev=v0.6.1#e188cd8405d38032c45c6ebb3fe3774bbd05601c" }
 dependencies = [
     { name = "asyncpg" },
     { name = "fastapi" },
@@ -493,7 +493,7 @@ requires-dist = [
     { name = "boto3", specifier = ">=1.35.0,<2.0" },
     { name = "fastapi", specifier = ">=0.115.0,<1.0" },
     { name = "httpx", specifier = ">=0.27.0,<1.0" },
-    { name = "neatsprint-lib", git = "https://github.com/neatsprint/neatsprint-lib?rev=v0.4.0" },
+    { name = "neatsprint-lib", git = "https://github.com/neatsprint/neatsprint-lib?rev=v0.6.1" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0,<1.0" },
 ]
 
