@@ -77,18 +77,20 @@ async def internal_entries(
     _: ServiceDep,
     request: Request,
     session: AdminSession,
+    user_id: UUID | None = Query(default=None),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=500),
 ) -> JSONResponse:
     bind_tenant(session, tenant_id)
+    query = select(TimeEntry).where(
+        TimeEntry.tenant_id == tenant_id,
+        TimeEntry.deleted_at.is_(None),
+    )
+    if user_id is not None:
+        query = query.where(TimeEntry.user_id == user_id)
     rows = (
         await session.execute(
-            select(TimeEntry)
-            .where(
-                TimeEntry.tenant_id == tenant_id,
-                TimeEntry.deleted_at.is_(None),
-            )
-            .order_by(TimeEntry.started_at, TimeEntry.id)
+            query.order_by(TimeEntry.started_at, TimeEntry.id)
             .offset(offset)
             .limit(limit)
         )
