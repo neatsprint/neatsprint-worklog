@@ -13,6 +13,7 @@ from neatsprint_worklog.api.router import (
     _live_seconds,
     _range,
     _resolve_assignment,
+    _stop_comment,
     _target_user,
 )
 from neatsprint_worklog.db.models import WorkSession
@@ -61,6 +62,13 @@ def test_live_seconds_counts_wall_time_and_pauses() -> None:
 def test_stopped_session_reports_recorded_elapsed() -> None:
     session = _session(state="STOPPED", monotonic_elapsed_seconds=42.5)
     assert _live_seconds(session, datetime(2026, 11, 24, 12, 0, tzinfo=UTC)) == 42.5
+
+
+def test_stop_comment_prefers_the_text_entered_when_stopping() -> None:
+    assert _stop_comment("Fixed the login redirect", None) == "Fixed the login redirect"
+    assert _stop_comment("  Wrote tests  ", "old") == "Wrote tests"
+    assert _stop_comment(None, "set at start") == "set at start"
+    assert _stop_comment("", "set at start") == "set at start"
 
 
 def test_entry_duration_rejects_clock_gaming() -> None:
