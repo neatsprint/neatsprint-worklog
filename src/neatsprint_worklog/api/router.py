@@ -75,6 +75,12 @@ def _live_seconds(session: WorkSession, now: datetime) -> float:
     return max(0.0, round(elapsed, 1))
 
 
+def _stop_comment(supplied: str | None, existing: str | None) -> str | None:
+    """The comment entered at stop time wins; otherwise keep the one set at start."""
+    text = (supplied or "").strip()
+    return text or existing
+
+
 def session_payload(session: WorkSession, now: datetime | None = None) -> dict[str, object]:
     moment = now or _now()
     return {
@@ -413,6 +419,8 @@ async def stop_session(
     work_session.ended_at = now
     work_session.monotonic_elapsed_seconds = float(duration)
     work_session.client_clock_skew_ms = skew
+    comment = _stop_comment(payload.comment, work_session.comment)
+    work_session.comment = comment
     client_id = payload.client_id or new_id()
     entry = await _existing_entry(session, principal.tenant_id, client_id)
     if entry is None and duration > 0:
@@ -427,7 +435,7 @@ async def stop_session(
             ended_at=now,
             duration_seconds=duration,
             source="TIMER",
-            comment=work_session.comment,
+            comment=comment,
             client_id=client_id,
             session_id=work_session.id,
         )

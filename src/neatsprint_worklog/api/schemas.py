@@ -17,6 +17,7 @@ class SessionStart(BaseModel):
 class SessionStop(BaseModel):
     elapsed_seconds: float | None = Field(default=None, ge=0)
     client_id: UUID | None = None
+    comment: str | None = Field(default=None, max_length=2000)
 
 
 class IdleReport(BaseModel):
