@@ -1066,6 +1066,16 @@ async def delete_entry(entry_id: UUID, principal: WritePerm, session: SessionDep
     return Response(status_code=204)
 
 
+def _assert_note_editable(segment: IdleSegment) -> None:
+    """An approved idle segment is frozen; a supervisor must reset it to PENDING first."""
+    if segment.review_state == "APPROVED":
+        raise ApiError(
+            409,
+            "idle_note_locked",
+            "Approved idle time is locked. Ask a supervisor to reset it to pending.",
+        )
+
+
 @router.patch("/idle/{segment_id}", summary="Update the note on an idle segment")
 async def update_idle_note(
     segment_id: UUID,
@@ -1080,6 +1090,7 @@ async def update_idle_note(
         raise ApiError(404, "idle_segment_not_found", "Idle segment not found.")
     if entry.user_id != principal.user_id and not principal.can("work:log:edit_any"):
         raise ApiError(403, "permission_denied", "Only the owner can edit the idle note.")
+    _assert_note_editable(segment)
     text = (payload.note or "").strip()
     segment.note = text or None
     segment.updated_at = _now()

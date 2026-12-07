@@ -10,6 +10,7 @@ from neatsprint_lib.errors import ApiError
 
 from neatsprint_worklog.api import router as worklog_router
 from neatsprint_worklog.api.router import (
+    _assert_note_editable,
     _dedupe_idle_segments,
     _effective_seconds,
     _entry_duration,
@@ -253,6 +254,19 @@ def test_effective_seconds_excludes_unapproved_idle() -> None:
 def test_effective_seconds_is_clamped_at_zero() -> None:
     entry = SimpleNamespace(duration_seconds=100)
     assert _effective_seconds(entry, [_idle(600, "PENDING")]) == 0  # type: ignore[arg-type]
+
+
+def test_approved_idle_note_is_locked() -> None:
+    with pytest.raises(ApiError) as info:
+        _assert_note_editable(_idle(600, "APPROVED"))
+
+    assert info.value.status == 409
+    assert info.value.code == "idle_note_locked"
+
+
+def test_pending_and_rejected_idle_notes_stay_editable() -> None:
+    _assert_note_editable(_idle(600, "PENDING"))
+    _assert_note_editable(_idle(600, "REJECTED"))
 
 
 def test_duplicate_idle_segments_are_coalesced() -> None:
