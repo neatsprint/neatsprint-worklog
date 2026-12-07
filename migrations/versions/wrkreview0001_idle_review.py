@@ -27,17 +27,10 @@ def upgrade() -> None:
         "idle_segments",
         sa.Column("entry_id", postgresql.UUID(as_uuid=True), nullable=True),
     )
-    op.create_foreign_key(
-        "fk_idle_entry",
-        "idle_segments",
-        "time_entries",
-        ["entry_id"],
-        ["id"],
-        ondelete="CASCADE",
-    )
-    op.add_column(
-        "idle_segments", sa.Column("note", sa.String(length=500), nullable=True)
-    )
+    # No foreign key to time_entries: the table is RANGE-partitioned by started_at, so
+    # its primary key is (id, started_at) and a single-column FK target does not exist.
+    # Entry linkage is enforced by the application and the ix_idle_entry index below.
+    op.add_column("idle_segments", sa.Column("note", sa.String(length=500), nullable=True))
     op.add_column(
         "idle_segments",
         sa.Column(
@@ -76,9 +69,7 @@ def upgrade() -> None:
         "idle_segments",
         "entry_id IS NULL OR idle_seconds > 0",
     )
-    op.create_index(
-        "ix_idle_entry", "idle_segments", ["tenant_id", "entry_id", "started_at"]
-    )
+    op.create_index("ix_idle_entry", "idle_segments", ["tenant_id", "entry_id", "started_at"])
 
     # Link existing session-scoped segments to their time entry where possible.
     op.execute(
@@ -169,7 +160,6 @@ def downgrade() -> None:
     op.drop_column("idle_segments", "reviewed_by")
     op.drop_column("idle_segments", "review_state")
     op.drop_column("idle_segments", "note")
-    op.drop_constraint("fk_idle_entry", "idle_segments", type_="foreignkey")
     op.drop_column("idle_segments", "entry_id")
     op.alter_column(
         "idle_segments",

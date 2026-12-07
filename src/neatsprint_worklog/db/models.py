@@ -114,9 +114,7 @@ class IdleSegment(Base, TenantMixin):
     session_id: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("work_sessions.id", ondelete="CASCADE")
     )
-    entry_id: Mapped[uuid.UUID | None] = mapped_column(
-        PG_UUID(as_uuid=True), ForeignKey("time_entries.id", ondelete="CASCADE")
-    )
+    entry_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True))
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     ended_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     idle_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
