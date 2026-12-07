@@ -182,7 +182,7 @@ async def _task_sprint(request: Request, tenant_id: UUID, sprint_id: UUID) -> di
     )
 
 
-async def _time_policy(request: Request, tenant_id: UUID) -> bool:
+async def _policy(request: Request, tenant_id: UUID) -> dict[str, Any]:
     settings = request.app.state.settings
     token = settings.bootstrap_token
     if not token:
@@ -199,7 +199,12 @@ async def _time_policy(request: Request, tenant_id: UUID) -> bool:
         ) from exc
     if response.status_code != 200:
         raise ApiError(503, "dependency_unavailable", "Could not check the time policy right now.")
-    data = response.json().get("data") or {}
+    data = response.json().get("data")
+    return data if isinstance(data, dict) else {}
+
+
+async def _time_policy(request: Request, tenant_id: UUID) -> bool:
+    data = await _policy(request, tenant_id)
     return bool(data.get("allow_time_without_sprint"))
 
 
@@ -729,8 +734,16 @@ async def delete_entry(entry_id: UUID, principal: WritePerm, session: SessionDep
 
 @router.get("/policy", summary="Time logging policy for my tenant")
 async def time_policy(principal: ViewPerm, request: Request) -> JSONResponse:
-    allow = await _time_policy(request, principal.tenant_id)
-    return JSONResponse(envelope(request, {"allow_time_without_sprint": allow}))
+    policy = await _policy(request, principal.tenant_id)
+    return JSONResponse(
+        envelope(
+            request,
+            {
+                "allow_time_without_sprint": bool(policy.get("allow_time_without_sprint")),
+                "idle_threshold_minutes": int(policy.get("idle_threshold_minutes", 5) or 5),
+            },
+        )
+    )
 
 
 @router.get("/timesheet", summary="Weekly timesheet")
