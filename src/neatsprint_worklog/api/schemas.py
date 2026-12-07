@@ -14,10 +14,23 @@ class SessionStart(BaseModel):
     comment: str | None = Field(default=None, max_length=2000)
 
 
+class StopIdleSegment(BaseModel):
+    started_at: datetime
+    ended_at: datetime
+    idle_seconds: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _ordered(self) -> StopIdleSegment:
+        if self.ended_at <= self.started_at:
+            raise ValueError("ended_at must be after started_at")
+        return self
+
+
 class SessionStop(BaseModel):
     elapsed_seconds: float | None = Field(default=None, ge=0)
     client_id: UUID | None = None
     comment: str | None = Field(default=None, max_length=2000)
+    idle_segments: list[StopIdleSegment] = Field(default_factory=list, max_length=20)
 
 
 class IdleReport(BaseModel):
@@ -25,7 +38,8 @@ class IdleReport(BaseModel):
     started_at: datetime
     ended_at: datetime
     idle_seconds: int = Field(ge=0)
-    resolution: str = Field(pattern="^(ACCEPTED|DISCARDED|TRUNCATED)$")
+    resolution: str = Field(pattern="^(AUTO|ACCEPTED|DISCARDED|TRUNCATED)$")
+    comment: str | None = Field(default=None, max_length=500)
 
     @model_validator(mode="after")
     def _ordered(self) -> IdleReport:
@@ -69,6 +83,8 @@ class SyncEntry(BaseModel):
     started_at: datetime
     ended_at: datetime
     duration_seconds: int = Field(ge=1)
+    idle_seconds: int = Field(default=0, ge=0)
+    idle_note: str | None = Field(default=None, max_length=500)
     source: str = Field(default="IMPORT", pattern="^(TIMER|MANUAL|IMPORT)$")
     comment: str | None = Field(default=None, max_length=2000)
 

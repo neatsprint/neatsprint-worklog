@@ -76,8 +76,12 @@ class TimeEntry(Base, TenantMixin, TimestampMixin, SoftDeleteMixin):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     ended_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     duration_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    idle_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     source: Mapped[str] = mapped_column(String(16), nullable=False, default="TIMER")
     comment: Mapped[str | None] = mapped_column(Text)
+    idle_note: Mapped[str | None] = mapped_column(String(500))
     client_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
 
 
@@ -93,6 +97,7 @@ class IdleSegment(Base, TenantMixin):
     ended_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     idle_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
     resolution: Mapped[str] = mapped_column(String(16), nullable=False)
+    comment: Mapped[str | None] = mapped_column(String(500))
 
 
 class TimeEntryAudit(Base, TenantMixin):

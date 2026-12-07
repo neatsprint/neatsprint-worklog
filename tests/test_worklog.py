@@ -10,12 +10,14 @@ from neatsprint_lib.errors import ApiError
 from neatsprint_worklog.api import router as worklog_router
 from neatsprint_worklog.api.router import (
     _entry_duration,
+    _idle_summary,
     _live_seconds,
     _range,
     _resolve_assignment,
     _stop_comment,
     _target_user,
 )
+from neatsprint_worklog.api.schemas import StopIdleSegment
 from neatsprint_worklog.db.models import WorkSession
 
 
@@ -69,6 +71,19 @@ def test_stop_comment_prefers_the_text_entered_when_stopping() -> None:
     assert _stop_comment("  Wrote tests  ", "old") == "Wrote tests"
     assert _stop_comment(None, "set at start") == "set at start"
     assert _stop_comment("", "set at start") == "set at start"
+
+
+def test_idle_segments_count_in_full_and_carry_the_marker() -> None:
+    started = datetime(2026, 11, 24, 14, 32, tzinfo=UTC)
+    segment = StopIdleSegment(
+        started_at=started,
+        ended_at=started + timedelta(minutes=12),
+        idle_seconds=720,
+    )
+    total, note = _idle_summary([segment])
+    assert total == 720
+    assert note == "IDLE at 14:32"
+    assert _idle_summary([]) == (0, None)
 
 
 def test_entry_duration_rejects_clock_gaming() -> None:

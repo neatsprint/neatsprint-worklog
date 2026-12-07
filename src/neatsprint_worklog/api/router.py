@@ -31,6 +31,7 @@ from neatsprint_worklog.api.schemas import (
     ManualEntry,
     SessionStart,
     SessionStop,
+    StopIdleSegment,
     SyncRequest,
 )
 from neatsprint_worklog.db.models import IdleSegment, TimeEntry, TimeEntryAudit, WorkSession
@@ -81,6 +82,13 @@ def _stop_comment(supplied: str | None, existing: str | None) -> str | None:
     return text or existing
 
 
+def _idle_summary(segments: list[StopIdleSegment]) -> tuple[int, str | None]:
+    """Full-period idle totals plus the `IDLE at HH:MM` marker for the entry."""
+    total = sum(segment.idle_seconds for segment in segments)
+    markers = [f"IDLE at {segment.started_at.strftime('%H:%M')}" for segment in segments]
+    return total, "; ".join(markers) or None
+
+
 def session_payload(session: WorkSession, now: datetime | None = None) -> dict[str, object]:
     moment = now or _now()
     return {
@@ -109,6 +117,8 @@ def entry_payload(entry: TimeEntry) -> dict[str, object]:
         "started_at": entry.started_at.isoformat(),
         "ended_at": entry.ended_at.isoformat(),
         "duration_seconds": entry.duration_seconds,
+        "idle_seconds": entry.idle_seconds,
+        "idle_note": entry.idle_note,
         "source": entry.source,
         "comment": entry.comment,
         "client_id": str(entry.client_id),
@@ -297,6 +307,8 @@ def _add_entry(
     comment: str | None,
     client_id: UUID,
     session_id: UUID | None = None,
+    idle_seconds: int = 0,
+    idle_note: str | None = None,
 ) -> TimeEntry:
     entry = TimeEntry(
         id=new_id(),
@@ -309,6 +321,8 @@ def _add_entry(
         started_at=started_at,
         ended_at=ended_at,
         duration_seconds=duration_seconds,
+        idle_seconds=idle_seconds,
+        idle_note=idle_note,
         source=source,
         comment=comment,
         client_id=client_id,
@@ -429,6 +443,19 @@ async def stop_session(
     client_id = payload.client_id or new_id()
     entry = await _existing_entry(session, principal.tenant_id, client_id)
     if entry is None and duration > 0:
+        idle_seconds, idle_note = _idle_summary(payload.idle_segments)
+        for segment in payload.idle_segments:
+            session.add(
+                IdleSegment(
+                    tenant_id=principal.tenant_id,
+                    session_id=work_session.id,
+                    started_at=segment.started_at,
+                    ended_at=segment.ended_at,
+                    idle_seconds=segment.idle_seconds,
+                    resolution="AUTO",
+                    comment=f"IDLE at {segment.started_at.strftime('%H:%M')}",
+                )
+            )
         entry = _add_entry(
             session,
             tenant_id=principal.tenant_id,
@@ -443,6 +470,8 @@ async def stop_session(
             comment=comment,
             client_id=client_id,
             session_id=work_session.id,
+            idle_seconds=min(idle_seconds, duration),
+            idle_note=idle_note,
         )
     enqueue(
         session,
@@ -527,6 +556,7 @@ async def record_idle(
             ended_at=payload.ended_at,
             idle_seconds=payload.idle_seconds,
             resolution=payload.resolution,
+            comment=payload.comment,
         )
     )
     if payload.resolution in ("ACCEPTED", "TRUNCATED") and work_session.state != "STOPPED":
@@ -572,6 +602,8 @@ async def sync_entries(
             source=item.source,
             comment=item.comment,
             client_id=item.client_id,
+            idle_seconds=item.idle_seconds,
+            idle_note=item.idle_note,
         )
         created.append(str(entry.id))
     await session.commit()
