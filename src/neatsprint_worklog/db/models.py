@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from neatsprint_lib.db import Base, SoftDeleteMixin, TenantMixin, TimestampMixin
 from neatsprint_lib.events import OutboxEvent as OutboxEvent  # noqa: F401 - register table
 from neatsprint_lib.ids import new_id
 from sqlalchemy import (
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
@@ -87,17 +88,52 @@ class TimeEntry(Base, TenantMixin, TimestampMixin, SoftDeleteMixin):
 
 class IdleSegment(Base, TenantMixin):
     __tablename__ = "idle_segments"
-    __table_args__ = (Index("ix_idle_session", "session_id", "started_at"),)
+    __table_args__ = (
+        Index("ix_idle_session", "session_id", "started_at"),
+        Index("ix_idle_entry", "tenant_id", "entry_id", "started_at"),
+        CheckConstraint(
+            "review_state IN ('PENDING','APPROVED','REJECTED')",
+            name="ck_idle_review_state",
+        ),
+        CheckConstraint(
+            "entry_id IS NULL OR idle_seconds > 0",
+            name="ck_idle_positive",
+        ),
+        Index(
+            "ux_idle_entry_auto",
+            "tenant_id",
+            "entry_id",
+            "started_at",
+            "ended_at",
+            unique=True,
+            postgresql_where=text("entry_id IS NOT NULL AND resolution = 'AUTO'"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=new_id)
-    session_id: Mapped[uuid.UUID] = mapped_column(
-        PG_UUID(as_uuid=True), ForeignKey("work_sessions.id", ondelete="CASCADE"), nullable=False
+    session_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("work_sessions.id", ondelete="CASCADE")
+    )
+    entry_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("time_entries.id", ondelete="CASCADE")
     )
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     ended_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     idle_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
     resolution: Mapped[str] = mapped_column(String(16), nullable=False)
     comment: Mapped[str | None] = mapped_column(String(500))
+    note: Mapped[str | None] = mapped_column(String(500))
+    review_state: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="PENDING", server_default="PENDING"
+    )
+    reviewed_by: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(tz=UTC),
+        server_default=text("now()"),
+    )
 
 
 class TimeEntryAudit(Base, TenantMixin):

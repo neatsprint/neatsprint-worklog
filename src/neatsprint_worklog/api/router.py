@@ -7,7 +7,7 @@ import io
 from collections import defaultdict
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Annotated, Any
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 import httpx
 from fastapi import APIRouter, Depends, Query, Request
@@ -27,7 +27,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from neatsprint_worklog.api.schemas import (
     EntryUpdate,
+    IdleNoteUpdate,
     IdleReport,
+    IdleReview,
     ManualEntry,
     SessionStart,
     SessionStop,
@@ -51,6 +53,7 @@ TimerPerm = Annotated[Principal, Depends(require_permission("work:timer:start"))
 WritePerm = Annotated[Principal, Depends(require_permission("work:log:write"))]
 ViewPerm = Annotated[Principal, Depends(require_permission("work:log:view_own"))]
 ExportPerm = Annotated[Principal, Depends(require_permission("report:export"))]
+ReviewPerm = Annotated[Principal, Depends(require_permission("work:idle:review"))]
 
 EDIT_WINDOW = timedelta(hours=24)
 CLOCK_TOLERANCE_SECONDS = 120
@@ -123,6 +126,205 @@ def entry_payload(entry: TimeEntry) -> dict[str, object]:
         "comment": entry.comment,
         "client_id": str(entry.client_id),
     }
+
+
+def idle_segment_payload(segment: IdleSegment) -> dict[str, object]:
+    return {
+        "id": str(segment.id),
+        "entry_id": str(segment.entry_id) if segment.entry_id else None,
+        "started_at": segment.started_at.isoformat(),
+        "ended_at": segment.ended_at.isoformat(),
+        "idle_seconds": segment.idle_seconds,
+        "comment": segment.comment,
+        "note": segment.note,
+        "resolution": segment.resolution,
+        "review_state": segment.review_state,
+        "reviewed_by": str(segment.reviewed_by) if segment.reviewed_by else None,
+        "reviewed_at": segment.reviewed_at.isoformat() if segment.reviewed_at else None,
+    }
+
+
+def _effective_seconds(entry: TimeEntry, segments: list[IdleSegment]) -> int:
+    unapproved = sum(
+        segment.idle_seconds for segment in segments if segment.review_state != "APPROVED"
+    )
+    return max(0, entry.duration_seconds - unapproved)
+
+
+def _synthetic_idle_segment(entry: TimeEntry) -> IdleSegment:
+    """Fallback for entries that only carry totals (pre-review or old agents)."""
+    started = max(
+        entry.started_at, entry.ended_at - timedelta(seconds=entry.idle_seconds)
+    )
+    return IdleSegment(
+        id=uuid5(NAMESPACE_URL, f"neatsprint:idle:{entry.id}"),
+        tenant_id=entry.tenant_id,
+        entry_id=entry.id,
+        session_id=None,
+        started_at=started,
+        ended_at=entry.ended_at,
+        idle_seconds=entry.idle_seconds,
+        resolution="AUTO",
+        comment=entry.idle_note or f"IDLE at {started.strftime('%H:%M')}",
+        note=None,
+        review_state="PENDING",
+        reviewed_by=None,
+        reviewed_at=None,
+        updated_at=entry.ended_at,
+    )
+
+
+def _entry_idle_segments(
+    entry: TimeEntry, segments: list[IdleSegment]
+) -> list[IdleSegment]:
+    if segments:
+        return sorted(segments, key=lambda segment: segment.started_at)
+    if entry.idle_seconds > 0:
+        return [_synthetic_idle_segment(entry)]
+    return []
+
+
+def entry_payload_with_idle(
+    entry: TimeEntry, segments: list[IdleSegment]
+) -> dict[str, object]:
+    payload = entry_payload(entry)
+    resolved = _entry_idle_segments(entry, segments)
+    payload["idle_segments"] = [idle_segment_payload(segment) for segment in resolved]
+    payload["effective_seconds"] = _effective_seconds(entry, resolved)
+    return payload
+
+
+def _dedupe_idle_segments(
+    segments: list[StopIdleSegment],
+) -> list[StopIdleSegment]:
+    merged: dict[tuple[datetime, datetime], StopIdleSegment] = {}
+    for segment in segments:
+        key = (segment.started_at, segment.ended_at)
+        current = merged.get(key)
+        if current is None or segment.idle_seconds > current.idle_seconds:
+            merged[key] = segment
+    return list(merged.values())
+
+
+def _store_idle_segments(
+    session: AsyncSession,
+    *,
+    tenant_id: UUID,
+    entry: TimeEntry,
+    session_id: UUID | None,
+    segments: list[StopIdleSegment],
+    total_idle: int,
+    idle_note: str | None,
+    fallback_end: datetime,
+) -> list[IdleSegment]:
+    created: list[IdleSegment] = []
+    if segments:
+        for segment in segments:
+            created.append(
+                IdleSegment(
+                    tenant_id=tenant_id,
+                    entry_id=entry.id,
+                    session_id=session_id,
+                    started_at=segment.started_at,
+                    ended_at=segment.ended_at,
+                    idle_seconds=segment.idle_seconds,
+                    resolution="AUTO",
+                    comment=f"IDLE at {segment.started_at.strftime('%H:%M')}",
+                    review_state="PENDING",
+                    updated_at=fallback_end,
+                )
+            )
+    elif total_idle > 0:
+        total = min(total_idle, entry.duration_seconds)
+        started = max(entry.started_at, fallback_end - timedelta(seconds=total))
+        created.append(
+            IdleSegment(
+                tenant_id=tenant_id,
+                entry_id=entry.id,
+                session_id=session_id,
+                started_at=started,
+                ended_at=fallback_end,
+                idle_seconds=total,
+                resolution="AUTO",
+                comment=idle_note or f"IDLE at {started.strftime('%H:%M')}",
+                review_state="PENDING",
+                updated_at=fallback_end,
+            )
+        )
+    session.add_all(created)
+    return created
+
+
+async def _load_segments(
+    session: AsyncSession, tenant_id: UUID, entry_ids: list[UUID]
+) -> dict[UUID, list[IdleSegment]]:
+    if not entry_ids:
+        return {}
+    rows = (
+        await session.execute(
+            select(IdleSegment).where(
+                IdleSegment.tenant_id == tenant_id,
+                IdleSegment.entry_id.in_(entry_ids),
+            )
+        )
+    ).scalars()
+    grouped: dict[UUID, list[IdleSegment]] = defaultdict(list)
+    for row in rows:
+        if row.entry_id is not None:
+            grouped[row.entry_id].append(row)
+    return grouped
+
+
+async def _unlinked_session_segments(
+    session: AsyncSession, tenant_id: UUID, session_id: UUID
+) -> list[IdleSegment]:
+    return list(
+        (
+            await session.execute(
+                select(IdleSegment).where(
+                    IdleSegment.tenant_id == tenant_id,
+                    IdleSegment.session_id == session_id,
+                    IdleSegment.entry_id.is_(None),
+                )
+            )
+        ).scalars()
+    )
+
+
+async def _segment_or_404(
+    session: AsyncSession, tenant_id: UUID, segment_id: UUID
+) -> IdleSegment:
+    segment = await session.get(IdleSegment, segment_id)
+    if segment is None or segment.tenant_id != tenant_id:
+        raise ApiError(404, "idle_segment_not_found", "Idle segment not found.")
+    return segment
+
+
+async def _segment_entry(
+    session: AsyncSession, tenant_id: UUID, segment: IdleSegment
+) -> TimeEntry | None:
+    if segment.entry_id is not None:
+        entry = await session.get(TimeEntry, segment.entry_id)
+        if entry is not None and entry.tenant_id == tenant_id and entry.deleted_at is None:
+            return entry
+        return None
+    if segment.session_id is not None:
+        return (
+            (
+                await session.execute(
+                    select(TimeEntry)
+                    .where(
+                        TimeEntry.tenant_id == tenant_id,
+                        TimeEntry.session_id == segment.session_id,
+                        TimeEntry.deleted_at.is_(None),
+                    )
+                    .order_by(TimeEntry.ended_at.desc())
+                )
+            )
+            .scalars()
+            .first()
+        )
+    return None
 
 
 async def _open_session(
@@ -216,6 +418,38 @@ async def _policy(request: Request, tenant_id: UUID) -> dict[str, Any]:
 async def _time_policy(request: Request, tenant_id: UUID) -> bool:
     data = await _policy(request, tenant_id)
     return bool(data.get("allow_time_without_sprint"))
+
+
+async def _team_scope(
+    request: Request, tenant_id: UUID, user_id: UUID
+) -> set[UUID]:
+    """Team-scoped user ids for a reviewer, or 503 when the check cannot run."""
+    settings = request.app.state.settings
+    token = settings.service_token or settings.bootstrap_token
+    if not token:
+        raise ApiError(503, "team_scope_unavailable", "Team scoping is not configured.")
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            response = await client.get(
+                f"{settings.team_internal_url}/internal/users/{user_id}/scope",
+                params={"tenant_id": str(tenant_id)},
+                headers={"X-Service-Token": token},
+            )
+    except httpx.HTTPError as exc:
+        raise ApiError(
+            503, "team_scope_unavailable", "Could not check your team right now."
+        ) from exc
+    if response.status_code != 200:
+        raise ApiError(
+            503, "team_scope_unavailable", "Could not check your team right now."
+        )
+    data = response.json().get("data")
+    users = data.get("user_ids") if isinstance(data, dict) else None
+    if not isinstance(users, list):
+        raise ApiError(
+            503, "team_scope_unavailable", "Could not check your team right now."
+        )
+    return {UUID(str(item)) for item in users}
 
 
 async def _resolve_assignment(
@@ -443,36 +677,28 @@ async def stop_session(
     client_id = payload.client_id or new_id()
     entry = await _existing_entry(session, principal.tenant_id, client_id)
     if entry is None and duration > 0:
-        idle_seconds, idle_note = _idle_summary(payload.idle_segments)
-        if idle_seconds == 0 and payload.idle_seconds > 0:
-            # Offline agents send totals; keep one synthetic AUTO segment for reporting.
-            idle_seconds = min(payload.idle_seconds, duration)
-            started = now - timedelta(seconds=idle_seconds)
-            idle_note = payload.idle_note or f"IDLE at {started.strftime('%H:%M')}"
-            session.add(
-                IdleSegment(
-                    tenant_id=principal.tenant_id,
-                    session_id=work_session.id,
-                    started_at=started,
-                    ended_at=now,
-                    idle_seconds=idle_seconds,
-                    resolution="AUTO",
-                    comment=idle_note,
-                )
+        segments = _dedupe_idle_segments(payload.idle_segments)
+        linked: list[IdleSegment] = []
+        idle_note: str | None
+        if segments:
+            idle_seconds = min(
+                sum(segment.idle_seconds for segment in segments), duration
             )
+            idle_note = "; ".join(
+                f"IDLE at {segment.started_at.strftime('%H:%M')}"
+                for segment in segments
+            )
+        elif payload.idle_seconds > 0:
+            idle_seconds = min(payload.idle_seconds, duration)
+            idle_note = payload.idle_note
         else:
-            for segment in payload.idle_segments:
-                session.add(
-                    IdleSegment(
-                        tenant_id=principal.tenant_id,
-                        session_id=work_session.id,
-                        started_at=segment.started_at,
-                        ended_at=segment.ended_at,
-                        idle_seconds=segment.idle_seconds,
-                        resolution="AUTO",
-                        comment=f"IDLE at {segment.started_at.strftime('%H:%M')}",
-                    )
-                )
+            linked = await _unlinked_session_segments(
+                session, principal.tenant_id, work_session.id
+            )
+            idle_seconds = min(
+                sum(segment.idle_seconds for segment in linked), duration
+            )
+            idle_note = None
         entry = _add_entry(
             session,
             tenant_id=principal.tenant_id,
@@ -487,9 +713,35 @@ async def stop_session(
             comment=comment,
             client_id=client_id,
             session_id=work_session.id,
-            idle_seconds=min(idle_seconds, duration),
+            idle_seconds=idle_seconds,
             idle_note=idle_note,
         )
+        if segments:
+            _store_idle_segments(
+                session,
+                tenant_id=principal.tenant_id,
+                entry=entry,
+                session_id=work_session.id,
+                segments=segments,
+                total_idle=payload.idle_seconds,
+                idle_note=payload.idle_note,
+                fallback_end=now,
+            )
+        elif linked:
+            for segment in linked:
+                segment.entry_id = entry.id
+                segment.updated_at = now
+        elif idle_seconds > 0:
+            _store_idle_segments(
+                session,
+                tenant_id=principal.tenant_id,
+                entry=entry,
+                session_id=work_session.id,
+                segments=[],
+                total_idle=idle_seconds,
+                idle_note=payload.idle_note,
+                fallback_end=now,
+            )
     enqueue(
         session,
         event_type="work.session_stopped",
@@ -636,6 +888,19 @@ async def sync_entries(
             )
         project_id, sprint_id = scopes[scope_key]
         duration = _entry_duration(item.started_at, item.ended_at, item.duration_seconds)
+        segments = _dedupe_idle_segments(item.idle_segments)
+        idle_note: str | None
+        if segments:
+            idle_seconds = min(
+                sum(segment.idle_seconds for segment in segments), duration
+            )
+            idle_note = "; ".join(
+                f"IDLE at {segment.started_at.strftime('%H:%M')}"
+                for segment in segments
+            )
+        else:
+            idle_seconds = min(item.idle_seconds, duration)
+            idle_note = item.idle_note
         entry = _add_entry(
             session,
             tenant_id=principal.tenant_id,
@@ -649,9 +914,20 @@ async def sync_entries(
             source=item.source,
             comment=item.comment,
             client_id=item.client_id,
-            idle_seconds=item.idle_seconds,
-            idle_note=item.idle_note,
+            idle_seconds=idle_seconds,
+            idle_note=idle_note,
         )
+        if idle_seconds > 0:
+            _store_idle_segments(
+                session,
+                tenant_id=principal.tenant_id,
+                entry=entry,
+                session_id=None,
+                segments=segments,
+                total_idle=item.idle_seconds,
+                idle_note=item.idle_note,
+                fallback_end=item.ended_at,
+            )
         created.append(str(entry.id))
     await session.commit()
     response = JSONResponse(
@@ -706,7 +982,7 @@ async def list_entries(
     item_id: UUID | None = Query(default=None),
 ) -> JSONResponse:
     start, end = _range(from_date, to_date)
-    target_user = _target_user(principal, user_id)
+    target_user = await _target_user(request, principal, user_id)
     filters = [
         TimeEntry.tenant_id == principal.tenant_id,
         TimeEntry.user_id == target_user,
@@ -716,14 +992,27 @@ async def list_entries(
     ]
     if item_id:
         filters.append(TimeEntry.item_id == item_id)
-    rows = (
-        await session.execute(
-            select(TimeEntry)
-            .where(*filters)
-            .order_by(TimeEntry.started_at)
+    rows = list(
+        (
+            await session.execute(
+                select(TimeEntry)
+                .where(*filters)
+                .order_by(TimeEntry.started_at)
+            )
+        ).scalars()
+    )
+    segments = await _load_segments(
+        session, principal.tenant_id, [row.id for row in rows]
+    )
+    return JSONResponse(
+        envelope(
+            request,
+            [
+                entry_payload_with_idle(row, segments.get(row.id, []))
+                for row in rows
+            ],
         )
-    ).scalars()
-    return JSONResponse(envelope(request, [entry_payload(row) for row in rows]))
+    )
 
 
 @router.patch("/entries/{entry_id}", summary="Edit a time entry")
@@ -815,6 +1104,64 @@ async def delete_entry(entry_id: UUID, principal: WritePerm, session: SessionDep
     return Response(status_code=204)
 
 
+@router.patch("/idle/{segment_id}", summary="Update the note on an idle segment")
+async def update_idle_note(
+    segment_id: UUID,
+    payload: IdleNoteUpdate,
+    principal: CurrentPrincipal,
+    request: Request,
+    session: SessionDep,
+) -> JSONResponse:
+    segment = await _segment_or_404(session, principal.tenant_id, segment_id)
+    entry = await _segment_entry(session, principal.tenant_id, segment)
+    if entry is None:
+        raise ApiError(404, "idle_segment_not_found", "Idle segment not found.")
+    if entry.user_id != principal.user_id and not principal.can("work:log:edit_any"):
+        raise ApiError(
+            403, "permission_denied", "Only the owner can edit the idle note."
+        )
+    text = (payload.note or "").strip()
+    segment.note = text or None
+    segment.updated_at = _now()
+    await session.commit()
+    return JSONResponse(envelope(request, idle_segment_payload(segment)))
+
+
+@router.post("/idle/{segment_id}/review", summary="Approve or reject an idle segment")
+async def review_idle(
+    segment_id: UUID,
+    payload: IdleReview,
+    principal: ReviewPerm,
+    request: Request,
+    session: SessionDep,
+) -> JSONResponse:
+    segment = await _segment_or_404(session, principal.tenant_id, segment_id)
+    entry = await _segment_entry(session, principal.tenant_id, segment)
+    if entry is None:
+        raise ApiError(404, "idle_segment_not_found", "Idle segment not found.")
+    if entry.user_id == principal.user_id:
+        raise ApiError(
+            403, "self_review_forbidden", "You cannot review your own idle time."
+        )
+    if not principal.can("work:log:view_all"):
+        if not principal.can("work:log:view_team"):
+            raise ApiError(
+                403, "permission_denied", "You cannot review this user's time."
+            )
+        scope = await _team_scope(request, principal.tenant_id, principal.user_id)
+        if entry.user_id not in scope:
+            raise ApiError(
+                403, "review_out_of_scope", "That user is not in your team."
+            )
+    reviewed_at = _now()
+    segment.review_state = payload.state
+    segment.reviewed_by = principal.user_id
+    segment.reviewed_at = reviewed_at
+    segment.updated_at = reviewed_at
+    await session.commit()
+    return JSONResponse(envelope(request, idle_segment_payload(segment)))
+
+
 @router.get("/policy", summary="Time logging policy for my tenant")
 async def time_policy(principal: ViewPerm, request: Request) -> JSONResponse:
     policy = await _policy(request, principal.tenant_id)
@@ -839,7 +1186,7 @@ async def timesheet(
     user_id: UUID | None = Query(default=None),
 ) -> JSONResponse:
     start, end = _range(from_date, to_date)
-    target_user = _target_user(principal, user_id)
+    target_user = await _target_user(request, principal, user_id)
     rows = list(
         (
             await session.execute(
@@ -855,11 +1202,18 @@ async def timesheet(
             )
         ).scalars()
     )
+    segments_by_entry = await _load_segments(
+        session, principal.tenant_id, [row.id for row in rows]
+    )
     by_day: dict[str, int] = defaultdict(int)
+    effective_by_day: dict[str, int] = defaultdict(int)
     by_project: dict[str, int] = defaultdict(int)
     by_item: dict[str, int] = defaultdict(int)
     for entry in rows:
-        by_day[entry.started_at.date().isoformat()] += entry.duration_seconds
+        day = entry.started_at.date().isoformat()
+        by_day[day] += entry.duration_seconds
+        idle = _entry_idle_segments(entry, segments_by_entry.get(entry.id, []))
+        effective_by_day[day] += _effective_seconds(entry, idle)
         if entry.project_id:
             by_project[str(entry.project_id)] += entry.duration_seconds
         if entry.item_id:
@@ -872,8 +1226,14 @@ async def timesheet(
                 "to": (end - timedelta(days=1)).date().isoformat(),
                 "user_id": str(target_user),
                 "total_seconds": sum(by_day.values()),
+                "total_effective_seconds": sum(effective_by_day.values()),
                 "days": [
-                    {"date": day, "seconds": seconds} for day, seconds in sorted(by_day.items())
+                    {
+                        "date": day,
+                        "seconds": seconds,
+                        "effective_seconds": effective_by_day[day],
+                    }
+                    for day, seconds in sorted(by_day.items())
                 ],
                 "projects": [
                     {"project_id": project, "seconds": seconds}
@@ -883,7 +1243,10 @@ async def timesheet(
                     {"item_id": item, "seconds": seconds}
                     for item, seconds in sorted(by_item.items())
                 ],
-                "entries": [entry_payload(entry) for entry in rows],
+                "entries": [
+                    entry_payload_with_idle(entry, segments_by_entry.get(entry.id, []))
+                    for entry in rows
+                ],
             },
         )
     )
@@ -899,7 +1262,7 @@ async def export_timesheet(
     user_id: UUID | None = Query(default=None),
 ) -> JSONResponse:
     start, end = _range(from_date, to_date)
-    target_user = _target_user(principal, user_id)
+    target_user = await _target_user(request, principal, user_id)
     rows = list(
         (
             await session.execute(
@@ -963,9 +1326,16 @@ def _range(from_date: date | None, to_date: date | None) -> tuple[datetime, date
     return start, end
 
 
-def _target_user(principal: Principal, user_id: UUID | None) -> UUID:
+async def _target_user(
+    request: Request, principal: Principal, user_id: UUID | None
+) -> UUID:
     if user_id is None or user_id == principal.user_id:
         return principal.user_id
-    if not principal.can("work:log:view_all"):
-        raise ApiError(403, "permission_denied", "You cannot view another user's time.")
-    return user_id
+    if principal.can("work:log:view_all"):
+        return user_id
+    if principal.can("work:log:view_team"):
+        scope = await _team_scope(request, principal.tenant_id, principal.user_id)
+        if user_id in scope:
+            return user_id
+        raise ApiError(403, "permission_denied", "That user is not in your team.")
+    raise ApiError(403, "permission_denied", "You cannot view another user's time.")

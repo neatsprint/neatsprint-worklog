@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -9,6 +10,8 @@ from neatsprint_lib.errors import ApiError
 
 from neatsprint_worklog.api import router as worklog_router
 from neatsprint_worklog.api.router import (
+    _dedupe_idle_segments,
+    _effective_seconds,
     _entry_duration,
     _idle_summary,
     _live_seconds,
@@ -18,7 +21,7 @@ from neatsprint_worklog.api.router import (
     _target_user,
 )
 from neatsprint_worklog.api.schemas import StopIdleSegment
-from neatsprint_worklog.db.models import WorkSession
+from neatsprint_worklog.db.models import IdleSegment, WorkSession
 
 
 def _session(**overrides: object) -> WorkSession:
@@ -195,14 +198,70 @@ async def test_sprint_must_belong_to_the_project(monkeypatch: pytest.MonkeyPatch
     assert excinfo.value.code == "invalid_sprint"
 
 
-def test_target_user_requires_view_all_for_other_users() -> None:
+async def test_target_user_requires_view_all_or_team_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     me = uuid4()
     other = uuid4()
     own = _principal(me, {"work:log:view_own"})
     all_view = _principal(me, {"work:log:view_own", "work:log:view_all"})
+    team_view = _principal(me, {"work:log:view_own", "work:log:view_team"})
 
-    assert _target_user(own, None) == me
-    assert _target_user(own, me) == me
+    assert await _target_user(None, own, None) == me  # type: ignore[arg-type]
+    assert await _target_user(None, own, me) == me  # type: ignore[arg-type]
     with pytest.raises(ApiError):
-        _target_user(own, other)
-    assert _target_user(all_view, other) == other
+        await _target_user(None, own, other)  # type: ignore[arg-type]
+    assert await _target_user(None, all_view, other) == other  # type: ignore[arg-type]
+
+    async def team_scope(request: object, tenant_id: object, user_id: object) -> set[object]:
+        assert user_id == me
+        return {other}
+
+    monkeypatch.setattr(worklog_router, "_team_scope", team_scope)
+    assert await _target_user(None, team_view, other) == other  # type: ignore[arg-type]
+
+    async def empty_scope(request: object, tenant_id: object, user_id: object) -> set[object]:
+        return set()
+
+    monkeypatch.setattr(worklog_router, "_team_scope", empty_scope)
+    with pytest.raises(ApiError):
+        await _target_user(None, team_view, other)  # type: ignore[arg-type]
+
+
+def _idle(seconds: int, state: str) -> IdleSegment:
+    started = datetime(2026, 11, 24, 13, 10, tzinfo=UTC)
+    return IdleSegment(
+        id=uuid4(),
+        tenant_id=uuid4(),
+        entry_id=uuid4(),
+        started_at=started,
+        ended_at=started + timedelta(seconds=seconds),
+        idle_seconds=seconds,
+        resolution="AUTO",
+        review_state=state,
+    )
+
+
+def test_effective_seconds_excludes_unapproved_idle() -> None:
+    entry = SimpleNamespace(duration_seconds=3600)
+    segments = [_idle(600, "PENDING"), _idle(300, "APPROVED"), _idle(120, "REJECTED")]
+
+    assert _effective_seconds(entry, segments) == 3600 - 720  # type: ignore[arg-type]
+    assert _effective_seconds(entry, [segments[1]]) == 3600  # type: ignore[arg-type]
+
+
+def test_effective_seconds_is_clamped_at_zero() -> None:
+    entry = SimpleNamespace(duration_seconds=100)
+    assert _effective_seconds(entry, [_idle(600, "PENDING")]) == 0  # type: ignore[arg-type]
+
+
+def test_duplicate_idle_segments_are_coalesced() -> None:
+    started = datetime(2026, 11, 24, 13, 10, tzinfo=UTC)
+    end = started + timedelta(minutes=5)
+    first = StopIdleSegment(started_at=started, ended_at=end, idle_seconds=300)
+    second = StopIdleSegment(started_at=started, ended_at=end, idle_seconds=320)
+
+    merged = _dedupe_idle_segments([first, second])
+
+    assert len(merged) == 1
+    assert merged[0].idle_seconds == 320

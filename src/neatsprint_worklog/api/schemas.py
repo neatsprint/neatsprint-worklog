@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, model_validator
@@ -85,6 +86,7 @@ class SyncEntry(BaseModel):
     started_at: datetime
     ended_at: datetime
     duration_seconds: int = Field(ge=1)
+    idle_segments: list[StopIdleSegment] = Field(default_factory=list, max_length=20)
     idle_seconds: int = Field(default=0, ge=0)
     idle_note: str | None = Field(default=None, max_length=500)
     source: str = Field(default="IMPORT", pattern="^(TIMER|MANUAL|IMPORT)$")
@@ -99,3 +101,11 @@ class SyncEntry(BaseModel):
 
 class SyncRequest(BaseModel):
     entries: list[SyncEntry] = Field(min_length=1, max_length=500)
+
+
+class IdleNoteUpdate(BaseModel):
+    note: str | None = Field(default=None, max_length=500)
+
+
+class IdleReview(BaseModel):
+    state: Literal["APPROVED", "REJECTED", "PENDING"]
