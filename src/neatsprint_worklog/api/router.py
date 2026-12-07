@@ -554,6 +554,36 @@ async def current_session(
     return JSONResponse(envelope(request, session_payload(work_session) if work_session else None))
 
 
+@router.get("/today", summary="My day totals for the dashboard")
+async def today_totals(
+    principal: CurrentPrincipal, request: Request, session: SessionDep
+) -> JSONResponse:
+    work_session = await _open_session(session, principal.tenant_id, principal.user_id)
+    day_start = _now().replace(hour=0, minute=0, second=0, microsecond=0)
+    rows = list(
+        (
+            await session.execute(
+                select(TimeEntry).where(
+                    TimeEntry.tenant_id == principal.tenant_id,
+                    TimeEntry.user_id == principal.user_id,
+                    TimeEntry.deleted_at.is_(None),
+                    TimeEntry.started_at >= day_start,
+                )
+            )
+        ).scalars()
+    )
+    return JSONResponse(
+        envelope(
+            request,
+            {
+                "current": session_payload(work_session) if work_session else None,
+                "total_seconds": sum(entry.duration_seconds for entry in rows),
+                "idle_seconds": sum(entry.idle_seconds for entry in rows),
+            },
+        )
+    )
+
+
 @router.post("/idle", summary="Record an idle segment")
 async def record_idle(
     payload: IdleReport, principal: TimerPerm, request: Request, session: SessionDep
@@ -673,19 +703,23 @@ async def list_entries(
     from_date: date | None = Query(default=None, alias="from"),
     to_date: date | None = Query(default=None, alias="to"),
     user_id: UUID | None = Query(default=None),
+    item_id: UUID | None = Query(default=None),
 ) -> JSONResponse:
     start, end = _range(from_date, to_date)
     target_user = _target_user(principal, user_id)
+    filters = [
+        TimeEntry.tenant_id == principal.tenant_id,
+        TimeEntry.user_id == target_user,
+        TimeEntry.deleted_at.is_(None),
+        TimeEntry.started_at >= start,
+        TimeEntry.started_at < end,
+    ]
+    if item_id:
+        filters.append(TimeEntry.item_id == item_id)
     rows = (
         await session.execute(
             select(TimeEntry)
-            .where(
-                TimeEntry.tenant_id == principal.tenant_id,
-                TimeEntry.user_id == target_user,
-                TimeEntry.deleted_at.is_(None),
-                TimeEntry.started_at >= start,
-                TimeEntry.started_at < end,
-            )
+            .where(*filters)
             .order_by(TimeEntry.started_at)
         )
     ).scalars()
