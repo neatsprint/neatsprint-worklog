@@ -31,6 +31,8 @@ class SessionStop(BaseModel):
     client_id: UUID | None = None
     comment: str | None = Field(default=None, max_length=2000)
     idle_segments: list[StopIdleSegment] = Field(default_factory=list, max_length=20)
+    idle_seconds: int = Field(default=0, ge=0)
+    idle_note: str | None = Field(default=None, max_length=500)
 
 
 class IdleReport(BaseModel):

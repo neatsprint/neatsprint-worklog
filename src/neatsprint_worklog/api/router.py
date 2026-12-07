@@ -444,18 +444,35 @@ async def stop_session(
     entry = await _existing_entry(session, principal.tenant_id, client_id)
     if entry is None and duration > 0:
         idle_seconds, idle_note = _idle_summary(payload.idle_segments)
-        for segment in payload.idle_segments:
+        if idle_seconds == 0 and payload.idle_seconds > 0:
+            # Offline agents send totals; keep one synthetic AUTO segment for reporting.
+            idle_seconds = min(payload.idle_seconds, duration)
+            started = now - timedelta(seconds=idle_seconds)
+            idle_note = payload.idle_note or f"IDLE at {started.strftime('%H:%M')}"
             session.add(
                 IdleSegment(
                     tenant_id=principal.tenant_id,
                     session_id=work_session.id,
-                    started_at=segment.started_at,
-                    ended_at=segment.ended_at,
-                    idle_seconds=segment.idle_seconds,
+                    started_at=started,
+                    ended_at=now,
+                    idle_seconds=idle_seconds,
                     resolution="AUTO",
-                    comment=f"IDLE at {segment.started_at.strftime('%H:%M')}",
+                    comment=idle_note,
                 )
             )
+        else:
+            for segment in payload.idle_segments:
+                session.add(
+                    IdleSegment(
+                        tenant_id=principal.tenant_id,
+                        session_id=work_session.id,
+                        started_at=segment.started_at,
+                        ended_at=segment.ended_at,
+                        idle_seconds=segment.idle_seconds,
+                        resolution="AUTO",
+                        comment=f"IDLE at {segment.started_at.strftime('%H:%M')}",
+                    )
+                )
         entry = _add_entry(
             session,
             tenant_id=principal.tenant_id,
