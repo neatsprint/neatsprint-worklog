@@ -633,6 +633,88 @@ async def start_session(
     return response
 
 
+def _remote_stop_device_id(work_session: WorkSession) -> UUID:
+    """The desktop that owns this session, or a 409 explaining why it cannot be asked."""
+    if not work_session.device_id:
+        raise ApiError(
+            409,
+            "no_device",
+            "This timer was not started on a desktop agent. Stop it from the app that started it.",
+        )
+    try:
+        return UUID(work_session.device_id)
+    except ValueError as exc:
+        raise ApiError(
+            409, "no_device", "This timer is not linked to a desktop agent."
+        ) from exc
+
+
+async def _queue_stop_timer(
+    settings: Any, *, tenant_id: UUID, device_id: UUID
+) -> httpx.Response:
+    token = settings.service_token or settings.bootstrap_token
+    if not token:
+        raise ApiError(
+            503, "dependency_unavailable", "Remote timer control is not configured."
+        )
+    try:
+        async with httpx.AsyncClient(timeout=3) as client:
+            return await client.post(
+                f"{settings.monitoring_internal_url}"
+                f"/internal/devices/{device_id}/commands",
+                params={"tenant_id": str(tenant_id)},
+                json={"type": "STOP_TIMER"},
+                headers={"X-Service-Token": token},
+            )
+    except httpx.HTTPError as exc:
+        raise ApiError(
+            503, "dependency_unavailable", "Could not reach the desktop agent registry."
+        ) from exc
+
+
+@router.post(
+    "/timer/stop-remote",
+    status_code=202,
+    summary="Ask the desktop agent to stop the running timer",
+)
+async def stop_remote_timer(
+    principal: TimerPerm, request: Request, session: SessionDep
+) -> JSONResponse:
+    """Queue `STOP_TIMER` for the desktop that owns this session (`P2-T11`).
+
+    The phone does not write the time entry: the desktop stops its own timer, so the entry keeps
+    the idle segments and the client id it would have had if the user clicked Stop. The agent
+    polls commands every 20 seconds, hence `202 Accepted`; if it is offline the command waits and
+    is applied when it reconnects.
+    """
+    work_session = await _open_session(session, principal.tenant_id, principal.user_id)
+    if work_session is None:
+        raise ApiError(404, "no_active_session", "There is no running work session.")
+    device_id = _remote_stop_device_id(work_session)
+    response = await _queue_stop_timer(
+        request.app.state.settings, tenant_id=principal.tenant_id, device_id=device_id
+    )
+    if response.status_code == 404:
+        raise ApiError(
+            409, "device_not_found", "The desktop that started this timer is no longer registered."
+        )
+    if response.status_code >= 400:
+        raise ApiError(
+            503, "dependency_unavailable", "Could not ask the desktop agent to stop."
+        )
+    return JSONResponse(
+        envelope(
+            request,
+            {
+                "requested": True,
+                "session_id": str(work_session.id),
+                "device_id": str(device_id),
+            },
+        ),
+        status_code=202,
+    )
+
+
 @router.post("/stop", summary="Stop the current work session")
 async def stop_session(
     payload: SessionStop, principal: TimerPerm, request: Request, session: SessionDep
