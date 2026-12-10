@@ -15,13 +15,15 @@ from neatsprint_worklog.api.router import _queue_stop_timer, _remote_stop_device
 from neatsprint_worklog.db.models import WorkSession
 
 DEVICE = uuid4()
+TENANT = UUID(int=7)
+USER = UUID(int=9)
 
 
 def _session(**overrides: object) -> WorkSession:
     values: dict[str, object] = {
         "id": uuid4(),
-        "tenant_id": uuid4(),
-        "user_id": uuid4(),
+        "tenant_id": TENANT,
+        "user_id": USER,
         "device_id": str(DEVICE),
         "state": "RUNNING",
         "started_at": datetime(2026, 12, 9, 9, 0, tzinfo=UTC),
@@ -84,13 +86,13 @@ async def test_stop_command_posts_the_expected_request(
     monkeypatch.setattr(worklog_router.httpx, "AsyncClient", lambda timeout: fake)
 
     response = await _queue_stop_timer(
-        _settings(), tenant_id=UUID(int=7), device_id=DEVICE
+        _settings(), tenant_id=TENANT, user_id=USER, device_id=DEVICE
     )
 
     assert response.status_code == 201
     url, kwargs = fake.calls[0]
     assert url == f"http://neatsprint-monitoring:8000/internal/devices/{DEVICE}/commands"
-    assert kwargs["params"] == {"tenant_id": str(UUID(int=7))}
+    assert kwargs["params"] == {"tenant_id": str(TENANT), "user_id": str(USER)}
     assert kwargs["json"] == {"type": "STOP_TIMER"}
     assert kwargs["headers"] == {"X-Service-Token": "service-token"}
 
@@ -103,7 +105,7 @@ async def test_service_token_falls_back_to_the_bootstrap_token(
     monkeypatch.setattr(worklog_router.httpx, "AsyncClient", lambda timeout: fake)
 
     await _queue_stop_timer(
-        _settings(service_token=None), tenant_id=uuid4(), device_id=DEVICE
+        _settings(service_token=None), tenant_id=TENANT, user_id=USER, device_id=DEVICE
     )
 
     assert fake.calls[0][1]["headers"] == {"X-Service-Token": "bootstrap-token"}
@@ -114,7 +116,8 @@ async def test_missing_token_is_reported_as_unconfigured() -> None:
     with pytest.raises(ApiError) as caught:
         await _queue_stop_timer(
             _settings(service_token=None, bootstrap_token=None),
-            tenant_id=uuid4(),
+            tenant_id=TENANT,
+            user_id=USER,
             device_id=DEVICE,
         )
 
@@ -130,7 +133,9 @@ async def test_transport_failure_is_reported_as_unavailable(
     monkeypatch.setattr(worklog_router.httpx, "AsyncClient", lambda timeout: fake)
 
     with pytest.raises(ApiError) as caught:
-        await _queue_stop_timer(_settings(), tenant_id=uuid4(), device_id=DEVICE)
+        await _queue_stop_timer(
+            _settings(), tenant_id=TENANT, user_id=USER, device_id=DEVICE
+        )
 
     assert caught.value.status == 503
     assert caught.value.code == "dependency_unavailable"
