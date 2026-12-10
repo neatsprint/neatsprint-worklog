@@ -589,13 +589,13 @@ async def start_session(
     replay = await replay_if_seen(request, principal, fingerprint=fingerprint_payload(payload))
     if replay is not None:
         return replay
+    # The signed device identity wins: an agent cannot claim another desktop, and a web-started
+    # session simply has no device. Ownership is checked against Monitoring before anything opens.
+    device_id = _start_device(payload.device_id, principal.device_id)
+    if device_id:
+        await _assert_owned_device(request, principal, device_id)
     existing = await _open_session(session, principal.tenant_id, principal.user_id)
-    if existing is not None:
-        raise ApiError(
-            409,
-            "session_exists",
-            "A work session is already running. Stop it before starting another.",
-        )
+    _session_conflict(existing, device_id)
     project_id, sprint_id = await _resolve_assignment(
         request, principal.tenant_id, payload.item_id, payload.project_id, payload.sprint_id
     )
@@ -607,7 +607,7 @@ async def start_session(
         item_id=payload.item_id,
         project_id=project_id,
         sprint_id=sprint_id,
-        device_id=payload.device_id,
+        device_id=device_id,
         state="RUNNING",
         started_at=started,
         last_heartbeat_at=started,
@@ -633,6 +633,103 @@ async def start_session(
     return response
 
 
+def _start_device(payload_device: str | None, principal_device: UUID | None) -> str | None:
+    """Which device a start may claim.
+
+    A device-signed call always uses its own identity; a web token may name a device only if it
+    does not contradict an authenticated one. Anything else would let a caller stamp a session
+    with another machine.
+    """
+    own = str(principal_device) if principal_device is not None else None
+    requested = (payload_device or "").strip() or None
+    if own and requested and requested != own:
+        raise ApiError(
+            422, "invalid_device", "A timer cannot be started for another device."
+        )
+    return own or requested
+
+
+def _session_conflict(existing: WorkSession | None, device_id: str | None) -> None:
+    """One open session per user; a second device must not silently take over.
+
+    `session_exists` is the same-device retry (the agent re-opens after a crash and may stop and
+    restart its own session). `session_on_other_device` is refused, so the user stops the first
+    timer on that desktop or from the phone.
+    """
+    if existing is None:
+        return
+    same_device = (existing.device_id or None) == (device_id or None)
+    if same_device:
+        raise ApiError(
+            409,
+            "session_exists",
+            "A work session is already running. Stop it before starting another.",
+        )
+    if existing.device_id:
+        raise ApiError(
+            409,
+            "session_on_other_device",
+            "A timer is already running on another desktop. Stop it on that desktop or from your "
+            "phone first.",
+        )
+    raise ApiError(
+        409,
+        "session_on_other_device",
+        "A timer is already running from the web app. Stop it there or from your phone first.",
+    )
+
+
+async def _monitoring_device(request: Request, device_id: UUID) -> dict[str, Any]:
+    settings = request.app.state.settings
+    token = settings.service_token or settings.bootstrap_token
+    if not token:
+        raise ApiError(
+            503, "dependency_unavailable", "Device verification is not configured."
+        )
+    try:
+        async with httpx.AsyncClient(timeout=3) as client:
+            response = await client.get(
+                f"{settings.monitoring_internal_url}/internal/devices/{device_id}",
+                headers={"X-Service-Token": token},
+            )
+    except httpx.HTTPError as exc:
+        raise ApiError(
+            503, "dependency_unavailable", "Could not verify the desktop right now."
+        ) from exc
+    if response.status_code == 404:
+        raise ApiError(422, "invalid_device", "That desktop is not registered.")
+    if response.status_code != 200:
+        raise ApiError(
+            503, "dependency_unavailable", "Could not verify the desktop right now."
+        )
+    payload = response.json().get("data")
+    if not isinstance(payload, dict):
+        raise ApiError(
+            503, "dependency_unavailable", "Could not verify the desktop right now."
+        )
+    return payload
+
+
+async def _assert_owned_device(
+    request: Request, principal: Principal, device_id: str
+) -> UUID:
+    """A device may only ever start sessions for its own user in its own tenant."""
+    try:
+        parsed = UUID(device_id)
+    except ValueError as exc:
+        raise ApiError(422, "invalid_device", "That device id is not valid.") from exc
+    device = await _monitoring_device(request, parsed)
+    if device.get("tenant_id") != str(principal.tenant_id) or device.get(
+        "user_id"
+    ) != str(principal.user_id):
+        raise ApiError(
+            422,
+            "invalid_device",
+            "That desktop belongs to another user. Start the timer on your own device.",
+        )
+    return parsed
+
+
 def _remote_stop_device_id(work_session: WorkSession) -> UUID:
     """The desktop that owns this session, or a 409 explaining why it cannot be asked."""
     if not work_session.device_id:
@@ -650,7 +747,7 @@ def _remote_stop_device_id(work_session: WorkSession) -> UUID:
 
 
 async def _queue_stop_timer(
-    settings: Any, *, tenant_id: UUID, device_id: UUID
+    settings: Any, *, tenant_id: UUID, user_id: UUID, device_id: UUID
 ) -> httpx.Response:
     token = settings.service_token or settings.bootstrap_token
     if not token:
@@ -662,7 +759,7 @@ async def _queue_stop_timer(
             return await client.post(
                 f"{settings.monitoring_internal_url}"
                 f"/internal/devices/{device_id}/commands",
-                params={"tenant_id": str(tenant_id)},
+                params={"tenant_id": str(tenant_id), "user_id": str(user_id)},
                 json={"type": "STOP_TIMER"},
                 headers={"X-Service-Token": token},
             )
@@ -692,7 +789,10 @@ async def stop_remote_timer(
         raise ApiError(404, "no_active_session", "There is no running work session.")
     device_id = _remote_stop_device_id(work_session)
     response = await _queue_stop_timer(
-        request.app.state.settings, tenant_id=principal.tenant_id, device_id=device_id
+        request.app.state.settings,
+        tenant_id=principal.tenant_id,
+        user_id=principal.user_id,
+        device_id=device_id,
     )
     if response.status_code == 404:
         raise ApiError(
