@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import secrets
-from typing import Annotated
+from datetime import datetime
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse
 from neatsprint_lib.db import bind_tenant, get_session
 from neatsprint_lib.errors import ApiError
-from sqlalchemy import select
+from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from neatsprint_worklog.db.models import TimeEntry, WorkSession
@@ -30,6 +31,31 @@ async def _service_guard(
 
 
 ServiceDep = Annotated[None, Depends(_service_guard)]
+
+
+def entries_query(
+    tenant_id: UUID,
+    *,
+    user_id: UUID | None = None,
+    started_from: datetime | None = None,
+    started_before: datetime | None = None,
+) -> Select[Any]:
+    """Entries of one tenant, optionally one user, optionally a half-open time window.
+
+    Split out so the filter shape is unit-tested without a database (`P3-T06`): a single day is
+    `started_from=<day>` plus `started_before=<day + 1>`, so nothing is counted twice.
+    """
+    query = select(TimeEntry).where(
+        TimeEntry.tenant_id == tenant_id,
+        TimeEntry.deleted_at.is_(None),
+    )
+    if user_id is not None:
+        query = query.where(TimeEntry.user_id == user_id)
+    if started_from is not None:
+        query = query.where(TimeEntry.started_at >= started_from)
+    if started_before is not None:
+        query = query.where(TimeEntry.started_at < started_before)
+    return query
 
 
 def envelope(request: Request, data: object) -> dict[str, object]:
@@ -78,16 +104,15 @@ async def internal_entries(
     request: Request,
     session: AdminSession,
     user_id: UUID | None = Query(default=None),
+    started_from: datetime | None = Query(default=None),
+    started_before: datetime | None = Query(default=None),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=500),
 ) -> JSONResponse:
     bind_tenant(session, tenant_id)
-    query = select(TimeEntry).where(
-        TimeEntry.tenant_id == tenant_id,
-        TimeEntry.deleted_at.is_(None),
+    query = entries_query(
+        tenant_id, user_id=user_id, started_from=started_from, started_before=started_before
     )
-    if user_id is not None:
-        query = query.where(TimeEntry.user_id == user_id)
     rows = (
         await session.execute(
             query.order_by(TimeEntry.started_at, TimeEntry.id)
