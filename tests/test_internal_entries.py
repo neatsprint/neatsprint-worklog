@@ -45,3 +45,17 @@ def test_no_window_means_every_entry() -> None:
     sql = _sql(entries_query(TENANT, user_id=USER))
     assert "time_entries.started_at >=" not in sql
     assert "time_entries.started_at <" not in sql
+
+
+def test_project_time_query_groups_by_user_and_orders_by_totals() -> None:
+    from neatsprint_worklog.api.internal import project_time_query
+
+    sql = _sql(
+        project_time_query(TENANT, uuid4(), started_from=FROM, started_before=BEFORE)
+    )
+    assert "GROUP BY time_entries.user_id" in sql
+    assert "ORDER BY sum(time_entries.duration_seconds) DESC" in sql
+    assert "time_entries.project_id =" in sql
+    assert "time_entries.started_at >=" in sql
+    assert "time_entries.started_at <" in sql
+    assert "time_entries.deleted_at IS NULL" in sql
