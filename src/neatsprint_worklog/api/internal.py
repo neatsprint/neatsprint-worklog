@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import secrets
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse
 from neatsprint_lib.db import bind_tenant, get_session
 from neatsprint_lib.errors import ApiError
-from sqlalchemy import Select, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from neatsprint_worklog.db.models import TimeEntry, WorkSession
@@ -39,7 +39,7 @@ def entries_query(
     user_id: UUID | None = None,
     started_from: datetime | None = None,
     started_before: datetime | None = None,
-) -> Select[Any]:
+) -> Select[Any]:  # noqa: ANN401 - SQLAlchemy generic tuple
     """Entries of one tenant, optionally one user, optionally a half-open time window.
 
     Split out so the filter shape is unit-tested without a database (`P3-T06`): a single day is
@@ -136,4 +136,81 @@ async def internal_entries(
                 for row in rows
             ],
         )
+    )
+
+@router.get("/projects/{project_id}/time", summary="Internal per-user totals for a project")
+async def internal_project_time(
+    project_id: UUID,
+    tenant_id: UUID,
+    started_from: datetime,
+    started_before: datetime,
+    _: ServiceDep,
+    request: Request,
+    session: AdminSession,
+) -> JSONResponse:
+    """Who logged how much time on one project in a half-open window (`P3-T05` facts).
+
+    Totals only: the assistant phrases them, it never reads entries. The window is validated so a
+    caller cannot ask for an unbounded range and pull the whole history through this door.
+    """
+    if started_before <= started_from:
+        raise ApiError(422, "invalid_period", "The start of the window must precede its end.")
+    if started_before - started_from > timedelta(days=366):
+        raise ApiError(422, "invalid_period", "The window cannot exceed one year.")
+    bind_tenant(session, tenant_id)
+    rows = (
+        await session.execute(
+            project_time_query(
+                tenant_id,
+                project_id,
+                started_from=started_from,
+                started_before=started_before,
+            )
+        )
+    ).all()
+    users: list[dict[str, object]] = [
+        {"user_id": str(row[0]), "seconds": int(row[1] or 0), "entries": int(row[2] or 0)}
+        for row in rows
+    ]
+    total_seconds = sum(int(str(user["seconds"] or 0)) for user in users)
+    total_entries = sum(int(str(user["entries"] or 0)) for user in users)
+    return JSONResponse(
+        envelope(
+            request,
+            {
+                "project_id": str(project_id),
+                "from": started_from.isoformat(),
+                "to": started_before.isoformat(),
+                "total_seconds": total_seconds,
+                "total_entries": total_entries,
+                "users": users,
+            },
+        )
+    )
+
+
+def project_time_query(
+    tenant_id: UUID,
+    project_id: UUID,
+    *,
+    started_from: datetime,
+    started_before: datetime,
+ ) -> Any:  # noqa: E501 - the row tuple type varies with the dialect
+    """Per-user totals, largest first. Pure so its shape is tested without a database."""
+    total = func.sum(TimeEntry.duration_seconds)
+    return (
+        select(
+            TimeEntry.user_id,
+            total.label("seconds"),
+            func.count(TimeEntry.id).label("entries"),
+        )
+        .where(
+            TimeEntry.tenant_id == tenant_id,
+            TimeEntry.project_id == project_id,
+            TimeEntry.deleted_at.is_(None),
+            TimeEntry.started_at >= started_from,
+            TimeEntry.started_at < started_before,
+        )
+        .group_by(TimeEntry.user_id)
+        .order_by(total.desc(), TimeEntry.user_id)
     )
