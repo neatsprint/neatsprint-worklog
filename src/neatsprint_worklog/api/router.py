@@ -10,7 +10,7 @@ from typing import Annotated, Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import httpx
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
 from fastapi.responses import JSONResponse, Response
 from neatsprint_lib.auth import Principal, get_principal, require_permission
 from neatsprint_lib.db import get_tenant_session
@@ -37,6 +37,7 @@ from neatsprint_worklog.api.schemas import (
     SyncRequest,
 )
 from neatsprint_worklog.db.models import IdleSegment, TimeEntry, TimeEntryAudit, WorkSession
+from neatsprint_worklog.services.ai_index import index_entry, remove_entry
 from neatsprint_worklog.services.storage import presign_get, upload_csv
 
 router = APIRouter(tags=["work"])
@@ -817,7 +818,11 @@ async def stop_remote_timer(
 
 @router.post("/stop", summary="Stop the current work session")
 async def stop_session(
-    payload: SessionStop, principal: TimerPerm, request: Request, session: SessionDep
+    payload: SessionStop,
+    principal: TimerPerm,
+    request: Request,
+    session: SessionDep,
+    background: BackgroundTasks,
 ) -> Response:
     replay = await replay_if_seen(request, principal, fingerprint=fingerprint_payload(payload))
     if replay is not None:
@@ -911,6 +916,13 @@ async def stop_session(
         },
     )
     await session.commit()
+    if entry is not None:
+        background.add_task(
+            index_entry,
+            request.app.state.settings,
+            tenant_id=principal.tenant_id,
+            entry=entry,
+        )
     response = JSONResponse(
         envelope(
             request,
@@ -1024,12 +1036,17 @@ async def record_idle(
 
 @router.post("/sync", summary="Batch sync offline time entries")
 async def sync_entries(
-    payload: SyncRequest, principal: WritePerm, request: Request, session: SessionDep
+    payload: SyncRequest,
+    principal: WritePerm,
+    request: Request,
+    session: SessionDep,
+    background: BackgroundTasks,
 ) -> Response:
     replay = await replay_if_seen(request, principal, fingerprint=fingerprint_payload(payload))
     if replay is not None:
         return replay
     created: list[str] = []
+    indexed: list[TimeEntry] = []
     skipped: list[str] = []
     scopes: dict[tuple[UUID | None, UUID | None, UUID | None], tuple[UUID | None, UUID | None]] = {}
     for item in payload.entries:
@@ -1081,7 +1098,15 @@ async def sync_entries(
                 fallback_end=item.ended_at,
             )
         created.append(str(entry.id))
+        indexed.append(entry)
     await session.commit()
+    for entry in indexed:
+        background.add_task(
+            index_entry,
+            request.app.state.settings,
+            tenant_id=principal.tenant_id,
+            entry=entry,
+        )
     response = JSONResponse(
         envelope(request, {"created": created, "skipped": skipped}, count=len(created))
     )
@@ -1091,7 +1116,11 @@ async def sync_entries(
 
 @router.post("/entries", status_code=201, summary="Add manual time")
 async def create_entry(
-    payload: ManualEntry, principal: WritePerm, request: Request, session: SessionDep
+    payload: ManualEntry,
+    principal: WritePerm,
+    request: Request,
+    session: SessionDep,
+    background: BackgroundTasks,
 ) -> JSONResponse:
     project_id, sprint_id = await _resolve_assignment(
         request, principal.tenant_id, payload.item_id, payload.project_id, payload.sprint_id
@@ -1120,6 +1149,9 @@ async def create_entry(
         after=entry_payload(entry),
     )
     await session.commit()
+    background.add_task(
+        index_entry, request.app.state.settings, tenant_id=principal.tenant_id, entry=entry
+    )
     return JSONResponse(envelope(request, entry_payload(entry)), status_code=201)
 
 
@@ -1166,6 +1198,7 @@ async def update_entry(
     principal: WritePerm,
     request: Request,
     session: SessionDep,
+    background: BackgroundTasks,
 ) -> JSONResponse:
     entry = await session.get(TimeEntry, entry_id)
     if entry is None or entry.tenant_id != principal.tenant_id or entry.deleted_at is not None:
@@ -1219,11 +1252,20 @@ async def update_entry(
         },
     )
     await session.commit()
+    background.add_task(
+        index_entry, request.app.state.settings, tenant_id=principal.tenant_id, entry=entry
+    )
     return JSONResponse(envelope(request, entry_payload(entry)))
 
 
 @router.delete("/entries/{entry_id}", status_code=204, summary="Delete a time entry")
-async def delete_entry(entry_id: UUID, principal: WritePerm, session: SessionDep) -> Response:
+async def delete_entry(
+    entry_id: UUID,
+    principal: WritePerm,
+    request: Request,
+    session: SessionDep,
+    background: BackgroundTasks,
+) -> Response:
     entry = await session.get(TimeEntry, entry_id)
     if entry is None or entry.tenant_id != principal.tenant_id or entry.deleted_at is not None:
         raise ApiError(404, "not_found", "Time entry not found.")
@@ -1245,6 +1287,12 @@ async def delete_entry(entry_id: UUID, principal: WritePerm, session: SessionDep
         payload={"entry_id": str(entry.id), "user_id": str(entry.user_id)},
     )
     await session.commit()
+    background.add_task(
+        remove_entry,
+        request.app.state.settings,
+        tenant_id=principal.tenant_id,
+        entry_id=entry.id,
+    )
     return Response(status_code=204)
 
 

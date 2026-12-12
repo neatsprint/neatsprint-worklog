@@ -19,5 +19,10 @@ class Settings(ServiceSettings):
     s3_secret_key: str | None = None
     s3_region: str = "us-east-1"
 
+    # AI retrieval index (P3-T08). Best effort: failures never fail the write.
+    ai_index_enabled: bool = True
+    ai_internal_url: str = "http://neatsprint-ai:8000"
+    ai_index_timeout_seconds: float = 3.0
+
 
 settings = Settings()
