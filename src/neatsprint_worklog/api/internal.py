@@ -132,6 +132,8 @@ async def internal_entries(
                     "started_at": row.started_at.isoformat(),
                     "duration_seconds": row.duration_seconds,
                     "source": row.source,
+                    "comment": row.comment,
+                    "idle_note": row.idle_note,
                 }
                 for row in rows
             ],
