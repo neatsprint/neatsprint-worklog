@@ -18,6 +18,7 @@ from neatsprint_lib.logging import configure_logging
 
 from neatsprint_worklog.api.internal import router as internal_router
 from neatsprint_worklog.api.router import router
+from neatsprint_worklog.api.tenancy_api import router as tenancy_router
 from neatsprint_worklog.settings import settings
 
 configure_logging(settings.service_name, settings.log_level, settings.version)
@@ -103,6 +104,7 @@ app.include_router(
 )
 app.include_router(router, prefix=f"/api/v1/{settings.api_prefix}")
 app.include_router(internal_router)
+app.include_router(tenancy_router)
 
 
 @app.get("/", include_in_schema=False)
