@@ -1356,7 +1356,7 @@ async def update_idle_note(
 ) -> JSONResponse:
     segment = await _segment_or_404(session, principal.tenant_id, segment_id)
     entry = await _segment_entry(session, principal.tenant_id, segment)
-    if entry is None:
+    if entry is None or entry.deleted_at is not None:
         raise ApiError(404, "idle_segment_not_found", "Idle segment not found.")
     if entry.user_id != principal.user_id and not principal.can("work:log:edit_any"):
         raise ApiError(403, "permission_denied", "Only the owner can edit the idle note.")
@@ -1378,7 +1378,7 @@ async def review_idle(
 ) -> JSONResponse:
     segment = await _segment_or_404(session, principal.tenant_id, segment_id)
     entry = await _segment_entry(session, principal.tenant_id, segment)
-    if entry is None:
+    if entry is None or entry.deleted_at is not None:
         raise ApiError(404, "idle_segment_not_found", "Idle segment not found.")
     if entry.user_id == principal.user_id:
         raise ApiError(403, "self_review_forbidden", "You cannot review your own idle time.")
