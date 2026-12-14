@@ -513,6 +513,35 @@ def _entry_duration(started_at: datetime, ended_at: datetime, requested: int | N
     return duration
 
 
+async def _stored_effective_seconds(session: AsyncSession, entry: TimeEntry) -> int:
+    """Effective seconds from the entry's idle segments (ADR-025)."""
+    segments = list(
+        (
+            await session.execute(
+                select(IdleSegment).where(
+                    IdleSegment.tenant_id == entry.tenant_id,
+                    IdleSegment.entry_id == entry.id,
+                )
+            )
+        ).scalars()
+    )
+    return _effective_seconds(entry, _entry_idle_segments(entry, segments))
+
+
+def _time_event_payload(entry: TimeEntry, effective_seconds: int) -> dict[str, object]:
+    """Projection payload for `time_entry.*`; keeps reports aligned with effective time."""
+    return {
+        "entry_id": str(entry.id),
+        "user_id": str(entry.user_id),
+        "project_id": str(entry.project_id) if entry.project_id else None,
+        "item_id": str(entry.item_id) if entry.item_id else None,
+        "started_at": entry.started_at.isoformat(),
+        "duration_seconds": entry.duration_seconds,
+        "effective_seconds": effective_seconds,
+        "source": entry.source,
+    }
+
+
 def _add_entry(
     session: AsyncSession,
     *,
@@ -530,6 +559,7 @@ def _add_entry(
     session_id: UUID | None = None,
     idle_seconds: int = 0,
     idle_note: str | None = None,
+    effective_seconds: int | None = None,
 ) -> TimeEntry:
     entry = TimeEntry(
         id=new_id(),
@@ -561,6 +591,9 @@ def _add_entry(
             "item_id": str(item_id) if item_id else None,
             "project_id": str(project_id) if project_id else None,
             "duration_seconds": duration_seconds,
+            "effective_seconds": (
+                duration_seconds if effective_seconds is None else effective_seconds
+            ),
             "source": source,
             "started_at": started_at.isoformat(),
             "ended_at": ended_at.isoformat(),
@@ -861,6 +894,16 @@ async def stop_session(
             linked = await _unlinked_session_segments(session, principal.tenant_id, work_session.id)
             idle_seconds = min(sum(segment.idle_seconds for segment in linked), duration)
             idle_note = None
+        # New segments start as PENDING; only previously approved ones are already work (ADR-025).
+        unapproved = (
+            idle_seconds
+            if segments or payload.idle_seconds > 0
+            else sum(
+                segment.idle_seconds
+                for segment in linked
+                if segment.review_state != "APPROVED"
+            )
+        )
         entry = _add_entry(
             session,
             tenant_id=principal.tenant_id,
@@ -877,6 +920,7 @@ async def stop_session(
             session_id=work_session.id,
             idle_seconds=idle_seconds,
             idle_note=idle_note,
+            effective_seconds=max(0, duration - min(unapproved, duration)),
         )
         if segments:
             _store_idle_segments(
@@ -1085,6 +1129,8 @@ async def sync_entries(
             client_id=item.client_id,
             idle_seconds=idle_seconds,
             idle_note=idle_note,
+            # Offline segments arrive PENDING, so only approved idle survives later reviews.
+            effective_seconds=max(0, duration - idle_seconds),
         )
         if idle_seconds > 0:
             _store_idle_segments(
@@ -1241,15 +1287,9 @@ async def update_entry(
         event_type="time_entry.updated",
         tenant_id=principal.tenant_id,
         actor_id=principal.user_id,
-        payload={
-            "entry_id": str(entry.id),
-            "user_id": str(entry.user_id),
-            "project_id": str(entry.project_id) if entry.project_id else None,
-            "item_id": str(entry.item_id) if entry.item_id else None,
-            "started_at": entry.started_at.isoformat(),
-            "duration_seconds": entry.duration_seconds,
-            "source": entry.source,
-        },
+        payload=_time_event_payload(
+            entry, await _stored_effective_seconds(session, entry)
+        ),
     )
     await session.commit()
     background.add_task(
@@ -1353,6 +1393,16 @@ async def review_idle(
     segment.reviewed_by = principal.user_id
     segment.reviewed_at = reviewed_at
     segment.updated_at = reviewed_at
+    # Approval changes what counts as work, so reports must re-project the entry (ADR-025).
+    enqueue(
+        session,
+        event_type="time_entry.updated",
+        tenant_id=principal.tenant_id,
+        actor_id=principal.user_id,
+        payload=_time_event_payload(
+            entry, await _stored_effective_seconds(session, entry)
+        ),
+    )
     await session.commit()
     return JSONResponse(envelope(request, idle_segment_payload(segment)))
 
