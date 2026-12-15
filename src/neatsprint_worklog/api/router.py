@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 from collections import defaultdict
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from typing import Annotated, Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -1496,6 +1497,99 @@ async def timesheet(
     )
 
 
+def _human_duration(seconds: int) -> str:
+    total = max(0, int(seconds))
+    hours, remainder = divmod(total, 3600)
+    minutes = remainder // 60
+    if hours and minutes:
+        return f"{hours}h {minutes}m"
+    if hours:
+        return f"{hours}h"
+    if minutes:
+        return f"{minutes}m"
+    return f"{total}s"
+
+
+def _export_timezone(offset_minutes: int | None) -> tuple[timezone, str]:
+    minutes = offset_minutes or 0
+    zone = timezone(timedelta(minutes=minutes))
+    if minutes == 0:
+        return zone, "UTC"
+    sign = "+" if minutes > 0 else "-"
+    hours, rest = divmod(abs(minutes), 60)
+    return zone, f"UTC{sign}{hours:02d}:{rest:02d}"
+
+
+def _export_cells(
+    entry: TimeEntry,
+    segments: list[IdleSegment],
+    *,
+    project: str,
+    item: str,
+    sprint: str,
+    zone: timezone,
+    zone_label: str,
+) -> list[str]:
+    resolved = _entry_idle_segments(entry, segments)
+    started = entry.started_at.astimezone(zone)
+    ended = entry.ended_at.astimezone(zone)
+    source = entry.source.capitalize() if entry.source else ""
+    return [
+        started.strftime("%Y-%m-%d"),
+        started.strftime("%H:%M"),
+        ended.strftime("%H:%M"),
+        _human_duration(entry.duration_seconds),
+        _human_duration(_effective_seconds(entry, resolved)),
+        source,
+        project,
+        item,
+        sprint,
+        entry.comment or "",
+        zone_label,
+    ]
+
+
+async def _task_fact(request: Request, tenant_id: UUID, path: str) -> dict[str, Any] | None:
+    """Best-effort task lookup for export labels; degraded names are blank, never ids."""
+    settings = request.app.state.settings
+    token = settings.service_token or settings.bootstrap_token
+    if not token:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=3) as client:
+            response = await client.get(
+                f"{settings.task_internal_url}{path}",
+                params={"tenant_id": str(tenant_id)},
+                headers={"X-Service-Token": token},
+            )
+    except httpx.HTTPError:
+        return None
+    if response.status_code != 200:
+        return None
+    data = response.json().get("data")
+    return data if isinstance(data, dict) else None
+
+
+async def _task_names(
+    request: Request, tenant_id: UUID, ids: set[UUID], kind: str
+) -> dict[UUID, str]:
+    if not ids:
+        return {}
+
+    async def lookup(identifier: UUID) -> tuple[UUID, str]:
+        data = await _task_fact(request, tenant_id, f"/internal/{kind}/{identifier}")
+        if data is None:
+            return identifier, ""
+        if kind == "items":
+            return identifier, " · ".join(
+                str(part) for part in (data.get("key"), data.get("title")) if part
+            )
+        return identifier, str(data.get("name") or "")
+
+    pairs = await asyncio.gather(*(lookup(identifier) for identifier in sorted(ids, key=str)))
+    return dict(pairs)
+
+
 @router.get("/export", summary="Export a timesheet CSV")
 async def export_timesheet(
     principal: ExportPerm,
@@ -1505,6 +1599,7 @@ async def export_timesheet(
     to_date: date | None = Query(default=None, alias="to"),
     user: UUID | None = Query(default=None),
     user_id: UUID | None = Query(default=None),
+    tz_offset: int | None = Query(default=None, ge=-840, le=840),
 ) -> JSONResponse:
     start, end = _range(from_date, to_date)
     target_user = await _target_user(request, principal, user or user_id)
@@ -1523,34 +1618,56 @@ async def export_timesheet(
             )
         ).scalars()
     )
+    segments_by_entry = await _load_segments(
+        session, principal.tenant_id, [row.id for row in rows]
+    )
+    project_names = await _task_names(
+        request,
+        principal.tenant_id,
+        {row.project_id for row in rows if row.project_id is not None},
+        "projects",
+    )
+    item_names = await _task_names(
+        request,
+        principal.tenant_id,
+        {row.item_id for row in rows if row.item_id is not None},
+        "items",
+    )
+    sprint_names = await _task_names(
+        request,
+        principal.tenant_id,
+        {row.sprint_id for row in rows if row.sprint_id is not None},
+        "sprints",
+    )
+    zone, zone_label = _export_timezone(tz_offset)
     buffer = io.StringIO(newline="")
     writer = csv.writer(buffer)
     writer.writerow(
         [
-            "started_at",
-            "ended_at",
-            "duration_seconds",
-            "source",
-            "project_id",
-            "item_id",
-            "sprint_id",
-            "comment",
-            "client_id",
+            "Date",
+            "Started",
+            "Ended",
+            "Tracked",
+            "Effective",
+            "Source",
+            "Project",
+            "Item",
+            "Sprint",
+            "Comment",
+            "Timezone",
         ]
     )
     for entry in rows:
         writer.writerow(
-            [
-                entry.started_at.isoformat(),
-                entry.ended_at.isoformat(),
-                entry.duration_seconds,
-                entry.source,
-                str(entry.project_id) if entry.project_id else "",
-                str(entry.item_id) if entry.item_id else "",
-                str(entry.sprint_id) if entry.sprint_id else "",
-                entry.comment or "",
-                str(entry.client_id),
-            ]
+            _export_cells(
+                entry,
+                segments_by_entry.get(entry.id, []),
+                project=project_names.get(entry.project_id, "") if entry.project_id else "",
+                item=item_names.get(entry.item_id, "") if entry.item_id else "",
+                sprint=sprint_names.get(entry.sprint_id, "") if entry.sprint_id else "",
+                zone=zone,
+                zone_label=zone_label,
+            )
         )
     key = upload_csv(request, str(principal.tenant_id), buffer.getvalue().encode())
     return JSONResponse(
