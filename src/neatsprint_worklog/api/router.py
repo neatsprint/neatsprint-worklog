@@ -38,6 +38,7 @@ from neatsprint_worklog.api.schemas import (
     SyncRequest,
 )
 from neatsprint_worklog.db.models import IdleSegment, TimeEntry, TimeEntryAudit, WorkSession
+from neatsprint_worklog.services import agent_policy
 from neatsprint_worklog.services.ai_index import index_entry, remove_entry
 from neatsprint_worklog.services.storage import presign_get, upload_csv
 
@@ -662,8 +663,17 @@ async def start_session(
     # The signed device identity wins: an agent cannot claim another desktop, and a web-started
     # session simply has no device. Ownership is checked against Monitoring before anything opens.
     device_id = _start_device(payload.device_id, principal.device_id)
+    policy_decision: agent_policy.PolicyDecision | None = None
     if device_id:
         await _assert_owned_device(request, principal, device_id)
+        policy_decision = await agent_policy.enforce_device_policy(
+            request,
+            session=session,
+            principal=principal,
+            device_id=device_id,
+            agent_version=payload.agent_version,
+            action="work.session.start",
+        )
     existing = await _open_session(session, principal.tenant_id, principal.user_id)
     _session_conflict(existing, device_id)
     project_id, sprint_id = await _resolve_assignment(
@@ -697,7 +707,9 @@ async def start_session(
     )
     await session.commit()
     response = JSONResponse(
-        envelope(request, session_payload(work_session, started)), status_code=201
+        envelope(request, session_payload(work_session, started)),
+        status_code=201,
+        headers=agent_policy.policy_headers(policy_decision),
     )
     await remember_response(request, response)
     return response
@@ -1130,6 +1142,14 @@ async def sync_entries(
     replay = await replay_if_seen(request, principal, fingerprint=fingerprint_payload(payload))
     if replay is not None:
         return replay
+    sync_policy = await agent_policy.enforce_device_policy(
+        request,
+        session=session,
+        principal=principal,
+        device_id=str(principal.device_id) if principal.device_id is not None else None,
+        agent_version=payload.agent_version,
+        action="work.sync",
+    )
     created: list[str] = []
     indexed: list[TimeEntry] = []
     skipped: list[str] = []
@@ -1198,7 +1218,8 @@ async def sync_entries(
             entry=entry,
         )
     response = JSONResponse(
-        envelope(request, {"created": created, "skipped": skipped}, count=len(created))
+        envelope(request, {"created": created, "skipped": skipped}, count=len(created)),
+        headers=agent_policy.policy_headers(sync_policy),
     )
     await remember_response(request, response)
     return response

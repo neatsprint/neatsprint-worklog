@@ -13,6 +13,8 @@ class SessionStart(BaseModel):
     sprint_id: UUID | None = None
     device_id: str | None = Field(default=None, max_length=128)
     comment: str | None = Field(default=None, max_length=2000)
+    agent_version: str | None = Field(default=None, max_length=32)
+    platform: str | None = Field(default=None, max_length=32)
 
 
 class StopIdleSegment(BaseModel):
@@ -101,6 +103,8 @@ class SyncEntry(BaseModel):
 
 class SyncRequest(BaseModel):
     entries: list[SyncEntry] = Field(min_length=1, max_length=500)
+    agent_version: str | None = Field(default=None, max_length=32)
+    platform: str | None = Field(default=None, max_length=32)
 
 
 class IdleNoteUpdate(BaseModel):
