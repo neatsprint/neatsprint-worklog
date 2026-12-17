@@ -8,6 +8,7 @@ class Settings(ServiceSettings):
     service_token: str | None = None
     task_internal_url: str = "http://neatsprint-task:8000"
     core_internal_url: str = "http://neatsprint-core:8000"
+    iam_internal_url: str = "http://neatsprint-iam:8000"
     team_internal_url: str = "http://neatsprint-team:8000"
     monitoring_internal_url: str = "http://neatsprint-monitoring:8000"
     outbox_enabled: bool = True
