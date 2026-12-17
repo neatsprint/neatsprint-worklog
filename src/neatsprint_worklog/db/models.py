@@ -27,6 +27,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 SESSION_STATES = ("RUNNING", "PAUSED", "STOPPED")
 ENTRY_SOURCES = ("TIMER", "MANUAL", "IMPORT")
 IDLE_RESOLUTIONS = ("ACCEPTED", "DISCARDED", "TRUNCATED")
+VERIFICATION_STATES = ("VERIFIED", "UNVERIFIED")
 
 
 class WorkSession(Base, TenantMixin, TimestampMixin):
@@ -64,6 +65,10 @@ class TimeEntry(Base, TenantMixin, TimestampMixin, SoftDeleteMixin):
         Index("ix_entries_user_started", "tenant_id", "user_id", "started_at"),
         Index("ix_entries_project", "tenant_id", "project_id", "started_at"),
         Index("ix_entries_client", "tenant_id", "client_id"),
+        CheckConstraint(
+            "verification_state IN ('VERIFIED','UNVERIFIED')",
+            name="ck_entries_verification_state",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=new_id)
@@ -84,6 +89,12 @@ class TimeEntry(Base, TenantMixin, TimestampMixin, SoftDeleteMixin):
     comment: Mapped[str | None] = mapped_column(Text)
     idle_note: Mapped[str | None] = mapped_column(String(500))
     client_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    verification_state: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="UNVERIFIED", server_default="UNVERIFIED"
+    )
+    verification_reasons: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
 
 
 class IdleSegment(Base, TenantMixin):

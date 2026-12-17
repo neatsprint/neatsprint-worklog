@@ -16,6 +16,8 @@ def entry(started: datetime, duration: int = 3600, idle: int = 0) -> SimpleNames
         idle_seconds=idle,
         source="TIMER",
         comment="Reviewed feature",
+        verification_state="VERIFIED",
+        verification_reasons=[],
         project_id=uuid4(),
         item_id=uuid4(),
         sprint_id=uuid4(),
@@ -45,6 +47,8 @@ def test_export_cells_use_names_and_local_human_times() -> None:
         "AUTH · Login",
         "Sprint 1",
         "Reviewed feature",
+        "VERIFIED",
+        "",
         "UTC+05:30",
     ]
     assert all(str(started) not in cell for cell in cells)
