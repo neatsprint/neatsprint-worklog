@@ -20,6 +20,8 @@ from neatsprint_worklog.api.router import (
     _resolve_assignment,
     _stop_comment,
     _target_user,
+    _verification_for_session,
+    _verification_for_sync,
 )
 from neatsprint_worklog.api.schemas import StopIdleSegment
 from neatsprint_worklog.db.models import IdleSegment, WorkSession
@@ -68,6 +70,22 @@ def test_live_seconds_counts_wall_time_and_pauses() -> None:
 def test_stopped_session_reports_recorded_elapsed() -> None:
     session = _session(state="STOPPED", monotonic_elapsed_seconds=42.5)
     assert _live_seconds(session, datetime(2026, 11, 24, 12, 0, tzinfo=UTC)) == 42.5
+
+
+def test_time_verification_matrix() -> None:
+    session = _session(
+        last_heartbeat_at=datetime(2026, 11, 24, 9, 0, tzinfo=UTC),
+    )
+    assert _verification_for_session(session, 500) == ("VERIFIED", [])
+    assert _verification_for_session(session, 6000) == ("UNVERIFIED", ["CLOCK_SKEW"])
+    no_heartbeat = _session(last_heartbeat_at=None)
+    assert _verification_for_session(no_heartbeat, 0) == (
+        "UNVERIFIED",
+        ["NO_HEARTBEAT"],
+    )
+    assert _verification_for_sync("MANUAL") == ("UNVERIFIED", ["MANUAL"])
+    assert _verification_for_sync("IMPORT") == ("UNVERIFIED", ["IMPORT"])
+    assert _verification_for_sync("TIMER") == ("UNVERIFIED", ["OFFLINE_NO_LEASE"])
 
 
 def test_stop_comment_prefers_the_text_entered_when_stopping() -> None:

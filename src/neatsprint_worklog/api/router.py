@@ -59,6 +59,7 @@ ReviewPerm = Annotated[Principal, Depends(require_permission("work:idle:review")
 
 EDIT_WINDOW = timedelta(hours=24)
 CLOCK_TOLERANCE_SECONDS = 120
+CLOCK_SKEW_TOLERANCE_MS = 5000
 
 
 def envelope(request: Request, data: object, **meta: object) -> dict[str, object]:
@@ -79,6 +80,29 @@ def _live_seconds(session: WorkSession, now: datetime) -> float:
     if session.state == "PAUSED" and session.last_heartbeat_at is not None:
         elapsed -= max(0.0, (now - session.last_heartbeat_at).total_seconds())
     return max(0.0, round(elapsed, 1))
+
+
+def _verification_for_session(session: WorkSession, skew_ms: int) -> tuple[str, list[str]]:
+    """Server-backed timer entries are VERIFIED only when provenance checks pass."""
+
+    reasons: list[str] = []
+    if session.last_heartbeat_at is None:
+        reasons.append("NO_HEARTBEAT")
+    if abs(int(skew_ms)) > CLOCK_SKEW_TOLERANCE_MS:
+        reasons.append("CLOCK_SKEW")
+    if reasons:
+        return "UNVERIFIED", reasons
+    return "VERIFIED", []
+
+
+def _verification_for_sync(source: str) -> tuple[str, list[str]]:
+    """Offline/synced entries have no live server session backing them."""
+
+    if source == "MANUAL":
+        return "UNVERIFIED", ["MANUAL"]
+    if source == "IMPORT":
+        return "UNVERIFIED", ["IMPORT"]
+    return "UNVERIFIED", ["OFFLINE_NO_LEASE"]
 
 
 def _stop_comment(supplied: str | None, existing: str | None) -> str | None:
@@ -127,6 +151,8 @@ def entry_payload(entry: TimeEntry) -> dict[str, object]:
         "source": entry.source,
         "comment": entry.comment,
         "client_id": str(entry.client_id),
+        "verification_state": entry.verification_state or "UNVERIFIED",
+        "verification_reasons": list(entry.verification_reasons or []),
     }
 
 
@@ -540,6 +566,8 @@ def _time_event_payload(entry: TimeEntry, effective_seconds: int) -> dict[str, o
         "duration_seconds": entry.duration_seconds,
         "effective_seconds": effective_seconds,
         "source": entry.source,
+        "verification_state": entry.verification_state or "UNVERIFIED",
+        "verification_reasons": list(entry.verification_reasons or []),
     }
 
 
@@ -561,7 +589,10 @@ def _add_entry(
     idle_seconds: int = 0,
     idle_note: str | None = None,
     effective_seconds: int | None = None,
+    verification_state: str = "UNVERIFIED",
+    verification_reasons: list[str] | None = None,
 ) -> TimeEntry:
+    reasons = list(verification_reasons or [])
     entry = TimeEntry(
         id=new_id(),
         tenant_id=tenant_id,
@@ -578,6 +609,8 @@ def _add_entry(
         source=source,
         comment=comment,
         client_id=client_id,
+        verification_state=verification_state,
+        verification_reasons=reasons,
     )
     session.add(entry)
     enqueue(
@@ -596,6 +629,8 @@ def _add_entry(
                 duration_seconds if effective_seconds is None else effective_seconds
             ),
             "source": source,
+            "verification_state": verification_state,
+            "verification_reasons": reasons,
             "started_at": started_at.isoformat(),
             "ended_at": ended_at.isoformat(),
         },
@@ -905,6 +940,9 @@ async def stop_session(
                 if segment.review_state != "APPROVED"
             )
         )
+        verification_state, verification_reasons = _verification_for_session(
+            work_session, skew
+        )
         entry = _add_entry(
             session,
             tenant_id=principal.tenant_id,
@@ -922,6 +960,8 @@ async def stop_session(
             idle_seconds=idle_seconds,
             idle_note=idle_note,
             effective_seconds=max(0, duration - min(unapproved, duration)),
+            verification_state=verification_state,
+            verification_reasons=verification_reasons,
         )
         if segments:
             _store_idle_segments(
@@ -1115,6 +1155,7 @@ async def sync_entries(
         else:
             idle_seconds = min(item.idle_seconds, duration)
             idle_note = item.idle_note
+        verification_state, verification_reasons = _verification_for_sync(item.source)
         entry = _add_entry(
             session,
             tenant_id=principal.tenant_id,
@@ -1132,6 +1173,8 @@ async def sync_entries(
             idle_note=idle_note,
             # Offline segments arrive PENDING, so only approved idle survives later reviews.
             effective_seconds=max(0, duration - idle_seconds),
+            verification_state=verification_state,
+            verification_reasons=verification_reasons,
         )
         if idle_seconds > 0:
             _store_idle_segments(
@@ -1186,6 +1229,8 @@ async def create_entry(
         source="MANUAL",
         comment=payload.comment,
         client_id=payload.client_id or new_id(),
+        verification_state="UNVERIFIED",
+        verification_reasons=["MANUAL"],
     )
     _audit(
         session,
@@ -1252,6 +1297,7 @@ async def update_entry(
         raise ApiError(404, "not_found", "Time entry not found.")
     _assert_edit_window(principal, entry)
     before = entry_payload(entry)
+    old_time = (entry.started_at, entry.ended_at, entry.duration_seconds)
     data = payload.model_dump(exclude_unset=True)
     if {"item_id", "project_id", "sprint_id"} & data.keys():
         if "item_id" in data:
@@ -1275,6 +1321,13 @@ async def update_entry(
     entry.duration_seconds = _entry_duration(
         entry.started_at, entry.ended_at, data.get("duration_seconds")
     )
+    if entry.verification_state == "VERIFIED" and old_time != (
+        entry.started_at,
+        entry.ended_at,
+        entry.duration_seconds,
+    ):
+        entry.verification_state = "UNVERIFIED"
+        entry.verification_reasons = ["EDITED"]
     _audit(
         session,
         entry=entry,
@@ -1545,6 +1598,8 @@ def _export_cells(
         item,
         sprint,
         entry.comment or "",
+        entry.verification_state or "UNVERIFIED",
+        ",".join(entry.verification_reasons or []),
         zone_label,
     ]
 
@@ -1654,6 +1709,8 @@ async def export_timesheet(
             "Item",
             "Sprint",
             "Comment",
+            "Verification",
+            "Reasons",
             "Timezone",
         ]
     )

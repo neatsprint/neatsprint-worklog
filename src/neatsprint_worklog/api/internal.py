@@ -134,6 +134,8 @@ async def internal_entries(
                     "source": row.source,
                     "comment": row.comment,
                     "idle_note": row.idle_note,
+                    "verification_state": row.verification_state or "UNVERIFIED",
+                    "verification_reasons": list(row.verification_reasons or []),
                 }
                 for row in rows
             ],
