@@ -102,13 +102,19 @@ async def test_an_owned_device_passes_verification(
 
     async def fake_device(request: object, parsed: UUID) -> dict[str, object]:
         assert parsed == device_id
-        return {"tenant_id": str(tenant_id), "user_id": str(user_id)}
+        return {
+            "tenant_id": str(tenant_id),
+            "user_id": str(user_id),
+            "trust_level": "STANDARD",
+        }
 
     monkeypatch.setattr(worklog_router, "_monitoring_device", fake_device)
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(settings=None)))
 
     parsed = await _assert_owned_device(request, _principal(user_id, tenant_id), str(device_id))  # type: ignore[arg-type]
-    assert parsed == device_id
+    assert parsed["tenant_id"] == str(tenant_id)
+    assert parsed["user_id"] == str(user_id)
+    assert parsed["trust_level"] == "STANDARD"
 
 
 @pytest.mark.asyncio

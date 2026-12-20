@@ -36,6 +36,7 @@ class PolicyDecision:
     tenant_min_version: str | None
     enforce_tenant_version: bool
     platform_min_version: str | None
+    require_managed_devices: bool = False
 
     @classmethod
     def from_payload(cls, data: dict[str, Any]) -> PolicyDecision:
@@ -52,6 +53,7 @@ class PolicyDecision:
             tenant_min_version=_optional("tenant_min_version"),
             enforce_tenant_version=bool(data.get("enforce_tenant_version", False)),
             platform_min_version=_optional("platform_min_version"),
+            require_managed_devices=bool(data.get("require_managed_devices", False)),
         )
 
     @property
@@ -74,6 +76,7 @@ class PolicyDecision:
             "tenant_min_version": self.tenant_min_version,
             "enforce_tenant_version": self.enforce_tenant_version,
             "platform_min_version": self.platform_min_version,
+            "require_managed_devices": self.require_managed_devices,
         }
 
 
@@ -91,6 +94,27 @@ def policy_headers(decision: PolicyDecision | None) -> dict[str, str] | None:
     if decision is None:
         return None
     return {"X-Agent-Policy": decision.status}
+
+
+MANAGED_TRUST_LEVELS = frozenset({"MANAGED", "ATTESTED"})
+
+
+def enforce_managed_device(
+    device: dict[str, Any] | None, decision: PolicyDecision | None
+) -> None:
+    """Reject a timer/sync when the tenant requires a managed device (ADR-049)."""
+
+    if decision is None or not decision.require_managed_devices:
+        return
+    trust = str((device or {}).get("trust_level") or "STANDARD")
+    if trust not in MANAGED_TRUST_LEVELS:
+        raise ApiError(
+            403,
+            "managed_device_required",
+            "This workspace requires a managed device. Ask an administrator to approve this "
+            "device.",
+            title="Managed device required",
+        )
 
 
 async def fetch_policy(
