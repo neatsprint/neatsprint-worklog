@@ -20,6 +20,7 @@ def _payload(**overrides: object) -> dict[str, object]:
         "status": "LOG_ONLY",
         "enforced": False,
         "allowed": True,
+        "require_managed_devices": False,
     }
     values.update(overrides)
     return values
@@ -191,6 +192,18 @@ async def test_enforce_blocks_below_minimum_and_commits_audit_event(
     assert session.commits == 1
     assert events[0]["event_type"] == "agent.policy_blocked"
     assert audits[0]["action"] == "agent.policy_blocked"
+
+
+def test_managed_device_requirement_blocks_standard_device() -> None:
+    decision = agent_policy.PolicyDecision.from_payload(_payload(require_managed_devices=True))
+    with pytest.raises(ApiError) as error:
+        agent_policy.enforce_managed_device({"trust_level": "STANDARD"}, decision)
+    assert error.value.status == 403
+    assert error.value.code == "managed_device_required"
+
+    agent_policy.enforce_managed_device({"trust_level": "MANAGED"}, decision)
+    agent_policy.enforce_managed_device({"trust_level": "ATTESTED"}, decision)
+    agent_policy.enforce_managed_device(None, None)
 
 
 async def test_no_device_skips_policy(monkeypatch: pytest.MonkeyPatch) -> None:

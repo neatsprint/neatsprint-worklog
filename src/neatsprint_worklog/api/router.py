@@ -664,8 +664,9 @@ async def start_session(
     # session simply has no device. Ownership is checked against Monitoring before anything opens.
     device_id = _start_device(payload.device_id, principal.device_id)
     policy_decision: agent_policy.PolicyDecision | None = None
+    device: dict[str, Any] | None = None
     if device_id:
-        await _assert_owned_device(request, principal, device_id)
+        device = await _assert_owned_device(request, principal, device_id)
         policy_decision = await agent_policy.enforce_device_policy(
             request,
             session=session,
@@ -674,6 +675,7 @@ async def start_session(
             agent_version=payload.agent_version,
             action="work.session.start",
         )
+        agent_policy.enforce_managed_device(device, policy_decision)
     existing = await _open_session(session, principal.tenant_id, principal.user_id)
     _session_conflict(existing, device_id)
     project_id, sprint_id = await _resolve_assignment(
@@ -794,7 +796,7 @@ async def _monitoring_device(request: Request, device_id: UUID) -> dict[str, Any
 
 async def _assert_owned_device(
     request: Request, principal: Principal, device_id: str
-) -> UUID:
+) -> dict[str, Any]:
     """A device may only ever start sessions for its own user in its own tenant."""
     try:
         parsed = UUID(device_id)
@@ -809,7 +811,7 @@ async def _assert_owned_device(
             "invalid_device",
             "That desktop belongs to another user. Start the timer on your own device.",
         )
-    return parsed
+    return device
 
 
 def _remote_stop_device_id(work_session: WorkSession) -> UUID:
@@ -1150,6 +1152,11 @@ async def sync_entries(
         agent_version=payload.agent_version,
         action="work.sync",
     )
+    sync_device: dict[str, Any] | None = None
+    if principal.device_id is not None and sync_policy is not None:
+        if sync_policy.require_managed_devices:
+            sync_device = await _monitoring_device(request, principal.device_id)
+        agent_policy.enforce_managed_device(sync_device, sync_policy)
     created: list[str] = []
     indexed: list[TimeEntry] = []
     skipped: list[str] = []
